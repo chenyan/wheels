@@ -23,7 +23,16 @@ var (
 	LogFileNameMinutelyFormat = "2006-01-02T15:04"
 )
 
+var (
+	FileNameFormats = map[int]string{
+		WhenMinutely: LogFileNameMinutelyFormat,
+		WhenHourly:   LogFileNameHourlyFormat,
+		WhenDaily:    LogFileNameDailyFormat,
+	}
+)
+
 // TimedRotatingFile implement io.Writer
+//
 //	时间切分文件, 不能多进程使用
 //	log.Logger模块在Output()时本身会加锁,因此这里没有额外加锁
 type TimedRotatingFile struct {

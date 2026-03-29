@@ -14,7 +14,7 @@ func TestNewSFDailyLogger(t *testing.T) {
 	}
 	defer os.Remove(tempFile.Name())
 
-	logger, closer, err := NewSFDailyLogger(tempFile.Name(), slog.LevelInfo)
+	logger, closer, err := NewSFDailyJSONLogger(tempFile.Name(), slog.LevelInfo)
 	if err != nil {
 		t.Fatalf("Failed to create logger: %v", err)
 	}

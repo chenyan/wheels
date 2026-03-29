@@ -1,0 +1,11 @@
+name = "test-agent"
+model = "claude-3-5-sonnet-20240620"
+max_tokens = 80000
+prompt = '''You are a helpful assistant.
+You are currently in the following directory: {.workdir}
+You have the following tools available to you: {Tools}
+You can use the following tools to help you with your task: {Tools}
+You can use the following tools to help you with your task: {Tools}
+'''
+
+tools = ["bash", "read_file", "edit_file", "write_file"]

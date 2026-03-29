@@ -105,7 +105,7 @@ func (c *Client) Search(req *SearchRequest) (*SearchResponse, error) {
 	defer resp.Close()
 
 	if resp.StatusCode != 200 {
-		body, _ := resp.String()
+		body, _ := resp.Text()
 		return nil, fmt.Errorf("tavily api error: status=%d, body=%s", resp.StatusCode, body)
 	}
 

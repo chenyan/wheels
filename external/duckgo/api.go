@@ -3,9 +3,8 @@ package duckgo
 import (
 	"errors"
 	"fmt"
-	"slices"
 
-	"github.com/chenyan/wheels/external/cloudflare/browser"
+	"github.com/chenyan/wheels/external/webfetch"
 	"github.com/chenyan/wheels/funcs/seqs"
 )
 
@@ -14,20 +13,29 @@ const (
 )
 
 var (
-	cf *browser.Client
+	fetcher webfetch.Fetcher
 )
 
-func Init() {
-	cf = browser.NewClientWithEnv()
+func Init(fetcherType string, headless bool) {
+	switch fetcherType {
+	case webfetch.FetcherTypeChrome:
+		fetcher = &webfetch.ChromeFetcher{Headless: headless}
+	case webfetch.FetcherTypeCF:
+		fetcher = webfetch.NewCFBrowserFetcherFromEnv()
+	case webfetch.FetcherTypeBrowser:
+		fetcher = &webfetch.AgentBrowserFetcher{}
+	default:
+		panic(fmt.Sprintf("unknown fetcher type: %s", fetcherType))
+	}
 }
 
-func Query(query string) ([]SearchResult, error) {
-	if cf == nil || query == "" {
-		return nil, errors.New("cf or query is empty")
+func Query(query string, n int) ([]SearchResult, error) {
+	if fetcher == nil || query == "" {
+		return nil, errors.New("fetcher or query is empty")
 	}
 
 	url := fmt.Sprintf(BaseURL, query)
-	html, err := cf.GetBrowserHTML(url)
+	html, err := fetcher.GetHTML(url)
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +43,11 @@ func Query(query string) ([]SearchResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	return slices.Collect(seqs.Filter(rs, func(r SearchResult) bool {
+	rs = seqs.Filter(rs, func(r SearchResult) bool {
 		return !r.IsAd
-	})), nil
+	})
+	if n > 0 {
+		rs = seqs.Slice(rs, 0, n)
+	}
+	return rs, nil
 }

@@ -1,0 +1,188 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+)
+
+// ErrUnsupported 表示当前 Provider 未实现该能力（例如某厂商暂无独立图像生成接口）。
+var ErrUnsupported = errors.New("ai: provider does not support this operation")
+
+// --- 角色 ---
+
+type Role string
+
+const (
+	RoleSystem    Role = "system"
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleTool      Role = "tool"
+)
+
+// --- 消息内容块（对齐 AI SDK message parts）---
+
+type ContentPart interface {
+	isPart()
+}
+
+type TextPart struct {
+	Text string
+}
+
+func (TextPart) isPart() {}
+
+type ImagePart struct {
+	URL    string
+	Detail string // OpenAI: low | high | auto
+}
+
+func (ImagePart) isPart() {}
+
+type ToolCallPart struct {
+	ID        string
+	Name      string
+	Arguments json.RawMessage
+}
+
+func (ToolCallPart) isPart() {}
+
+type ToolResultPart struct {
+	ToolCallID string
+	Content    string
+	IsError    bool
+}
+
+func (ToolResultPart) isPart() {}
+
+// ModelMessage 单条对话消息；纯文本可只放 [TextPart]。
+type ModelMessage struct {
+	Role  Role
+	Name  string
+	Parts []ContentPart
+}
+
+// UserText 构造仅含一段文本的 user 消息。
+func UserText(text string) ModelMessage {
+	return ModelMessage{Role: RoleUser, Parts: []ContentPart{TextPart{Text: text}}}
+}
+
+// --- 生成请求 Gen / 响应 GenOut ---
+
+type ToolDef struct {
+	Name        string
+	Description string
+	Parameters  json.RawMessage // JSON Schema object
+}
+
+type ToolChoiceKind int
+
+const (
+	ToolChoiceAuto ToolChoiceKind = iota
+	ToolChoiceNone
+	ToolChoiceRequired
+	ToolChoiceFunction
+)
+
+// ToolChoice 控制模型如何使用工具。
+type ToolChoice struct {
+	Kind   ToolChoiceKind
+	Func   string // 当 Kind 为 ToolChoiceFunction 时为必填
+}
+
+type Gen struct {
+	Model         string
+	System        string
+	Messages      []ModelMessage
+	Prompt        string // 与 Messages 互斥补位：非空且 Messages 为空时视为单条 user 文本
+	MaxTokens     *int64
+	Temperature   *float64
+	TopP          *float64
+	StopSequences []string
+	Tools         []ToolDef
+	ToolChoice    ToolChoice
+}
+
+type FinishReason string
+
+const (
+	FinishStop           FinishReason = "stop"
+	FinishLength         FinishReason = "length"
+	FinishToolCalls      FinishReason = "tool_calls"
+	FinishContentFilter  FinishReason = "content_filter"
+	FinishEndTurn        FinishReason = "end_turn"
+	FinishUnknown        FinishReason = "unknown"
+)
+
+type Usage struct {
+	PromptTokens     int64
+	CompletionTokens int64
+	TotalTokens      int64
+}
+
+type GenOut struct {
+	Text         string
+	Message      *ModelMessage
+	FinishReason FinishReason
+	Usage        Usage
+	Raw          any
+}
+
+// --- 图像 Img / ImgOut ---
+
+type Img struct {
+	Model          string
+	Prompt         string
+	N              int
+	Size           string
+	Quality        string
+	ResponseFormat string // url | b64_json
+}
+
+type ImageOutput struct {
+	URL     string
+	B64JSON string
+	MIME    string
+}
+
+type ImgOut struct {
+	Images []ImageOutput
+	Usage  *Usage
+}
+
+// --- 流式 ---
+
+type StreamKind int
+
+const (
+	StreamKindTextDelta StreamKind = iota
+	StreamKindToolCallStart
+	StreamKindToolCallDelta
+	StreamKindToolCallEnd
+	StreamKindFinish
+	StreamKindError
+)
+
+type StreamFinish struct {
+	Reason FinishReason
+	Usage  Usage
+	// Out 流正常结束时的完整生成结果（含 Message 中的 tool_calls）；部分错误路径可能为 nil。
+	Out *GenOut
+}
+
+// StreamEvent 流式增量事件。
+type StreamEvent struct {
+	Kind StreamKind
+
+	Text            string // StreamKindTextDelta
+	ToolCallID      string // tool 相关
+	ToolName        string
+	ToolArgsDelta   string // StreamKindToolCallDelta：参数 JSON 片段
+	Finish          *StreamFinish // StreamKindFinish
+	Err             error         // StreamKindError
+}
+
+// StreamReader 拉取流式事件；在收到 StreamKindFinish 之后再次调用应返回 io.EOF。
+type StreamReader interface {
+	Next(ctx context.Context) (StreamEvent, error)
+}

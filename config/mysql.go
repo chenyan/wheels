@@ -46,15 +46,13 @@ func (conf *MySQLConf) DSN() string {
 
 func (conf *MySQLConf) Gen() (*sql.DB, error) {
 	dsn := conf.DSN()
-	db, err := sql.Open("mysql", dsn)
+	db, err := GenMySQLDB(dsn)
 	if err != nil {
 		return nil, err
 	}
-	db.SetConnMaxLifetime(MySQLMaxLifetime)
-	if conf.MaxConn <= 0 {
-		conf.MaxConn = MySQLDefaultMaxConn
+	if conf.MaxConn > 0 {
+		db.SetMaxOpenConns(conf.MaxConn)
 	}
-	db.SetMaxOpenConns(conf.MaxConn)
 	return db, nil
 }
 
@@ -77,4 +75,14 @@ func (conf *MySQLConf) GenSession() (db.Session, error) {
 
 func (conf *MySQLConf) String() string {
 	return fmt.Sprintf("mysql[%s/%s]", conf.Host, conf.DB)
+}
+
+func GenMySQLDB(dsn string) (*sql.DB, error) {
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetConnMaxLifetime(MySQLMaxLifetime)
+	db.SetMaxOpenConns(MySQLDefaultMaxConn)
+	return db, nil
 }
