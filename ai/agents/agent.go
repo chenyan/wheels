@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
+	"os"
 
 	"github.com/chenyan/wheels/ai"
 	"github.com/chenyan/wheels/ai/agents/skills"
@@ -45,6 +45,7 @@ type Agent struct {
 	history []ai.ModelMessage
 
 	SkillLoader *skills.Loader
+	SubAgents   map[string]*Agent
 }
 
 func New(p ai.Provider, name string, model string, maxTokens int64, system string, toolList []tools.Tool) *Agent {
@@ -64,31 +65,39 @@ func New(p ai.Provider, name string, model string, maxTokens int64, system strin
 	}
 }
 
-func NewFromToml(p ai.Provider, tomlstr string, variables map[string]any) (*Agent, error) {
-	var cfg struct {
-		Name      string   `toml:"name"`
-		Model     string   `toml:"model"`
-		MaxTokens int64    `toml:"max_tokens"`
-		Prompt    string   `toml:"prompt"`
-		SkillDir  string   `toml:"skill_dir"`
-		Tools     []string `toml:"tools"`
-	}
-	err := toml.Unmarshal([]byte(tomlstr), &cfg)
+// loadedAgentSpec 为 TOML 或 agx Markdown（YAML front matter）共用的字段；Prompt 为模板源字符串。
+// ApiBase、ApiKey 支持字面量或 `env(VAR)`；Model 支持 `openai/model_name` 等形式，参见 [parseModelRef]。
+type loadedAgentSpec struct {
+	Name      string   `yaml:"name" toml:"name"`
+	Model     string   `yaml:"model" toml:"model"`
+	APIBase   string   `yaml:"api_base" toml:"api_base"`
+	APIKey    string   `yaml:"api_key" toml:"api_key"`
+	MaxTokens int64    `yaml:"max_tokens" toml:"max_tokens"`
+	Prompt    string   `yaml:"prompt" toml:"prompt"`
+	SkillDir  string   `yaml:"skill_dir" toml:"skill_dir"`
+	Tools     []string `yaml:"tools" toml:"tools"`
+}
+
+func newFromLoadedSpec(cfg loadedAgentSpec, variables map[string]any) (*Agent, error) {
+	apiBase := resolveAgxValue(cfg.APIBase)
+	apiKey := resolveAgxValue(cfg.APIKey)
+	kind, modelID := parseModelRef(cfg.Model)
+	p, err := newProviderFromConfig(apiBase, apiKey, kind)
 	if err != nil {
 		return nil, err
 	}
-	agent := New(p, cfg.Name, cfg.Model, cfg.MaxTokens, "", []tools.Tool{})
-	for _, toolName := range cfg.Tools {
-		toolDef, ok := tools.PresetTools[toolName]
-		if !ok {
-			return nil, fmt.Errorf("tool not found: %s", toolName)
-		}
-		agent.AddTool(toolDef)
-	}
+	cfg.Model = modelID
 
+	agent := New(p, cfg.Name, cfg.Model, cfg.MaxTokens, "", []tools.Tool{})
+	for _, name := range cfg.Tools {
+		tdef, ok := tools.PresetTools[name]
+		if !ok {
+			return nil, fmt.Errorf("tool not found: %s", name)
+		}
+		agent.AddTool(tdef)
+	}
 	if cfg.SkillDir != "" {
-		err = agent.LoadSkills(cfg.SkillDir)
-		if err != nil {
+		if err := agent.LoadSkills(cfg.SkillDir); err != nil {
 			return nil, err
 		}
 	}
@@ -97,9 +106,33 @@ func NewFromToml(p ai.Provider, tomlstr string, variables map[string]any) (*Agen
 	}
 	variables[KeySubAgentDescriptions] = agent.GetSubAgentDescriptions()
 	variables[KeySkillDescriptions] = agent.GetSkillDescriptions()
-	prompt := prompts.LoadString(cfg.Prompt, variables)
-	agent.Config.Prompt = prompt
+	agent.Config.Prompt = prompts.LoadString(cfg.Prompt, variables)
 	return agent, nil
+}
+
+func NewFromToml(tomlstr string, variables map[string]any) (*Agent, error) {
+	var cfg loadedAgentSpec
+	if err := toml.Unmarshal([]byte(tomlstr), &cfg); err != nil {
+		return nil, err
+	}
+	return newFromLoadedSpec(cfg, variables)
+}
+
+// NewFromFile 从 agx 风格 Markdown（YAML front matter + 可选正文作 prompt 模板）加载 Agent，语义与 [NewFromToml] 相同。
+func NewFromFile(filename string, variables map[string]any) (*Agent, error) {
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
+	meta, body, err := prompts.ParseDoc(string(data), prompts.MetaYAMLParser[loadedAgentSpec])
+	if err != nil {
+		return nil, err
+	}
+	cfg := *meta
+	if cfg.Prompt == "" {
+		cfg.Prompt = body
+	}
+	return newFromLoadedSpec(cfg, variables)
 }
 
 func (a *Agent) GetPrompt() string {
@@ -191,31 +224,27 @@ func (a *Agent) AddTool(tool tools.Tool) {
 }
 
 func (a *Agent) ExecTool(id string, name string, msg json.RawMessage, printMessage func(message string)) ai.ToolResultPart {
-	tool, ok := a.toolMap[name]
-	Logger.Debug("name", a.Name, "execTool", "id", id, "name", name, "msg", msg, "tool", tool, "ok", ok)
+	tdef, ok := a.toolMap[name]
+	Logger.Debug("name", a.Name, "execTool", "id", id, "name", name, "msg", msg, "tool", tdef, "ok", ok)
 	if !ok {
-		return ai.ToolResultPart{
-			ToolCallID: id,
-			Content:    fmt.Sprintf("Tool not found: %s", name),
-			IsError:    true,
-		}
+		return ai.ToolResultPart{ToolCallID: id, Content: fmt.Sprintf("Tool not found: %s", name), IsError: true}
 	}
-	response, err := tool.Function(msg, printMessage)
+	s, err := tdef.Function(msg, printMessage)
 	if err != nil {
 		return ai.ToolResultPart{ToolCallID: id, Content: err.Error(), IsError: true}
 	}
-	return ai.ToolResultPart{ToolCallID: id, Content: response, IsError: false}
+	return ai.ToolResultPart{ToolCallID: id, Content: s, IsError: false}
 }
 
 func (a *Agent) GetSubAgentDescriptions() string {
-	descriptions := []string{}
-	// for name, subAgent := range a.SubAgents {
-	// 	descriptions = append(descriptions, fmt.Sprintf("- %s: %s", name, subAgent.Description))
-	// }
-	return strings.Join(descriptions, "\n")
+	// SubAgents 未实现列举时保持空串，供 prompt 模板占位。
+	return ""
 }
 
 func (a *Agent) GetSkillDescriptions() string {
+	if a.SkillLoader == nil {
+		return "(no skills loaded)"
+	}
 	return a.SkillLoader.GetDescriptions()
 }
 
