@@ -13,7 +13,7 @@ type Tool struct {
 	Description string                                                                         `json:"description"`
 	InputSchema json.RawMessage                                                                `json:"input_schema"`
 	FuncName    string                                                                         `json:"func_name"`
-	Function    func(input json.RawMessage, printMessage func(message string)) (string, error) // (result, error)
+	Function    func(input json.RawMessage, onData func(data string)) (string, error) // (result, error)
 	toolParam   anthropic.ToolUnionParam
 }
 
@@ -24,7 +24,10 @@ func GenerateSchema[T any]() json.RawMessage {
 	}
 	var t T
 	schemar := reflector.Reflect(&t)
-	bs, err := json.Marshal(schemar.Properties)
+	// Tool schema expects a full JSON schema object (not only `properties`).
+	// Returning only `properties` tends to weaken type constraints for models
+	// (e.g. `options` for tui_input being sent as a string instead of string[]).
+	bs, err := json.Marshal(schemar)
 	if err != nil {
 		panic(err)
 	}

@@ -23,13 +23,13 @@ type DiffApplyInput struct {
 	Diff string `json:"diff" jsonschema_description:"The diff to apply to the file."`
 }
 
-func DiffApply(input json.RawMessage, printMessage func(message string)) (string, error) {
+func DiffApply(input json.RawMessage, onData func(data string)) (string, error) {
 	diffApplyInput, err := ParseInput[DiffApplyInput](input)
 	if err != nil {
 		return "", err
 	}
 
-	printMessage(fmt.Sprintf("DiffApply(%s)", diffApplyInput.Path))
+	onData(fmt.Sprintf("DiffApply(%s)", diffApplyInput.Path))
 	files, _, err := gitdiff.Parse(strings.NewReader(diffApplyInput.Diff))
 	if err != nil {
 		return "", err

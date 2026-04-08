@@ -1,4 +1,4 @@
-package agents
+package providers
 
 import (
 	"fmt"
@@ -18,8 +18,8 @@ import (
 
 var envRefPattern = regexp.MustCompile(`(?i)^\s*env\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)\s*$`)
 
-// resolveAgxValue 将 `env(VAR_NAME)` 展开为环境变量值，否则返回原字符串（trim 后）。
-func resolveAgxValue(s string) string {
+// ResolveAgxValue 将 `env(VAR_NAME)` 展开为环境变量值，否则返回原字符串（trim 后）。
+func ResolveAgxValue(s string) string {
 	s = strings.TrimSpace(s)
 	if m := envRefPattern.FindStringSubmatch(s); m != nil {
 		return os.Getenv(m[1])
@@ -27,8 +27,8 @@ func resolveAgxValue(s string) string {
 	return s
 }
 
-// parseModelRef 解析 model：`provider/model_id` 表示对应后端与模型名；无 `/` 时默认 provider 为 anthropic，整串为 model_id。
-func parseModelRef(model string) (providerKind, modelID string) {
+// ParseModelRef 解析 model：`provider/model_id` 表示对应后端与模型名；无 `/` 时默认 provider 为 anthropic，整串为 model_id。
+func ParseModelRef(model string) (providerKind, modelID string) {
 	model = strings.TrimSpace(model)
 	before, after, ok := strings.Cut(model, "/")
 	if !ok {
@@ -37,7 +37,7 @@ func parseModelRef(model string) (providerKind, modelID string) {
 	return strings.ToLower(before), strings.TrimSpace(after)
 }
 
-func newProviderFromConfig(apiBase, apiKey, kind string) (ai.Provider, error) {
+func NewProvider(apiBase, apiKey, kind string) (ai.Provider, error) {
 	if apiKey == "" {
 		return nil, fmt.Errorf("agents: api_key 解析后为空，请在配置中设置 api_key 或 env(VAR)")
 	}

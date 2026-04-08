@@ -47,7 +47,7 @@ func (f *CFBrowserFetcher) GetText(url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return extract(html)
+	return ExtractContent(html)
 }
 
 func (f *AgentBrowserFetcher) GetHTML(url string) (string, error) {
@@ -59,7 +59,7 @@ func (f *AgentBrowserFetcher) GetText(url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return extract(html)
+	return ExtractContent(html)
 }
 
 func (f *ChromeFetcher) GetHTML(url string) (string, error) {
@@ -71,10 +71,10 @@ func (f *ChromeFetcher) GetText(url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return extract(html)
+	return ExtractContent(html)
 }
 
-func extract(html string) (string, error) {
+func ExtractContent(html string) (string, error) {
 	article, err := readability.FromReader(strings.NewReader(html), nil)
 	if err != nil {
 		return "", err

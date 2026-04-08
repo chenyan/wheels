@@ -29,7 +29,7 @@ type EditFileInput struct {
 
 var EditFileInputSchema = GenerateSchema[EditFileInput]()
 
-func EditFile(input json.RawMessage, printMessage func(message string)) (string, error) {
+func EditFile(input json.RawMessage, onData func(data string)) (string, error) {
 	editFileInput, err := ParseInput[EditFileInput](input)
 	if err != nil {
 		return "", err
@@ -50,7 +50,7 @@ func EditFile(input json.RawMessage, printMessage func(message string)) (string,
 	}
 	oldContent := string(content)
 	newContent := strings.Replace(oldContent, editFileInput.OldStr, editFileInput.NewStr, -1)
-	printMessage(fmt.Sprintf("Edit(%s) -> %d bytes", editFileInput.Path, len(newContent)))
+	onData(fmt.Sprintf("Edit(%s) -> %d bytes", editFileInput.Path, len(newContent)))
 	if newContent == oldContent && editFileInput.OldStr != "" {
 		return "", errors.New("old_str not found in the file")
 	}

@@ -41,7 +41,7 @@ func resolveReadLineRange(p ReadFileInput) (from, to int) {
 	return from, to
 }
 
-func ReadFile(msg json.RawMessage, printMessage func(message string)) (string, error) {
+func ReadFile(msg json.RawMessage, onData func(data string)) (string, error) {
 	input, err := ParseInput[ReadFileInput](msg)
 	if err != nil {
 		return "", err
@@ -57,6 +57,9 @@ func ReadFile(msg json.RawMessage, printMessage func(message string)) (string, e
 	if err != nil {
 		return "", err
 	}
-	printMessage(fmt.Sprintf("Read(%s: L%d-%d) -> %d lines", input.Path, from, to, len(lines)))
+	onData(fmt.Sprintf("Read(%s: L%d-%d) -> %d lines", input.Path, from, to, len(lines)))
+	for _, line := range lines {
+		onData(line)
+	}
 	return strings.Join(lines, "\n"), nil
 }

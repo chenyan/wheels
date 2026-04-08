@@ -13,7 +13,7 @@ import (
 
 var TUIInputToolDef = Tool{
 	Name:        "tui_input",
-	Description: "Input a value using a terminal UI",
+	Description: "Ask the user via the host UI (preferred over embedding a raw <hitl>{...}</hitl> block in prose).",
 	InputSchema: GenerateSchema[TUIInputInput](),
 	Function:    TUIInput,
 }
@@ -21,22 +21,35 @@ var TUIInputToolDef = Tool{
 type TUIInputInput struct {
 	Type     string   `json:"type" jsonschema_description:"The type of input to get. the type can be 'text', 'single choice', 'multiple choice', 'confirm', if type is 'single choice' or 'multiple choice', the options must be provided."`
 	Question string   `json:"question" jsonschema_description:"The question to ask the user."`
-	Options  []string `json:"options,omitempty" jsonschema_description:"The options to choose from. must be provided if type is 'single choice' or 'multiple choice'."`
+	Options  []string `json:"options,omitempty" jsonschema_description:"An array of option strings. must be provided if type is 'single choice' or 'multiple choice'."`
 }
 
-func TUIInput(msg json.RawMessage, printMessage func(message string)) (string, error) {
+// ValidateTUIInputInput 校验与 tui_input 工具一致的字段（供工具与 hitl 文本兜底共用）。
+func ValidateTUIInputInput(in *TUIInputInput) error {
+	t := strings.TrimSpace(in.Type)
+	switch t {
+	case "text", "confirm":
+		return nil
+	case "single choice", "multiple choice":
+		if len(in.Options) == 0 {
+			return errors.New("options must be provided if type is 'single choice' or 'multiple choice'")
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid type: %s", in.Type)
+	}
+}
+
+func TUIInput(msg json.RawMessage, onData func(data string)) (string, error) {
 	input, err := ParseInput[TUIInputInput](msg)
 	if err != nil {
 		return "", err
 	}
-
-	if input.Type == "single choice" || input.Type == "multiple choice" {
-		if len(input.Options) == 0 {
-			return "", errors.New("options must be provided if type is 'single choice' or 'multiple choice'")
-		}
+	if err := ValidateTUIInputInput(input); err != nil {
+		return "", err
 	}
 
-	switch input.Type {
+	switch strings.TrimSpace(input.Type) {
 	case "text":
 		return uiTextInput(input.Question)
 	case "single choice":

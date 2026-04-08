@@ -88,7 +88,6 @@ func (l *Loader) Load() error {
 			}
 			skill.Dir = filepath.Join(l.Dir, file.Name())
 			l.Skills[skill.Name] = skill
-			fmt.Printf("loaded skill: %s,%s,%s\n", skill.Name, skill.Description, skill.Dir)
 		}
 	}
 	return nil

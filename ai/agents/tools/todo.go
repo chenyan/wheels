@@ -204,13 +204,13 @@ func (tl *TodoList) RenderTUI() string {
 	return joinTodoPanel(lines)
 }
 
-func TodoUpdate(input json.RawMessage, printMessage func(message string)) (string, error) {
+func TodoUpdate(input json.RawMessage, onData func(data string)) (string, error) {
 	var todoUpdateInput TodoUpdateInput
 	err := json.Unmarshal(input, &todoUpdateInput)
 	if err != nil {
 		return "", err
 	}
-	printMessage(fmt.Sprintf("Todo(%d items)", len(todoUpdateInput.Items)))
+	onData(fmt.Sprintf("Todo(%d items)", len(todoUpdateInput.Items)))
 	r, err := Todos.Update(todoUpdateInput.Items)
 	if err != nil {
 		return "", err

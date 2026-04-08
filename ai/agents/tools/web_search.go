@@ -30,20 +30,22 @@ type WebSearchInput struct {
 	N     int    `json:"n" jsonschema_description:"The number of results to return."`
 }
 
-func WebSearch(input json.RawMessage, printMessage func(message string)) (string, error) {
+func WebSearch(input json.RawMessage, onData func(data string)) (string, error) {
 	var webSearchInput WebSearchInput
 	err := json.Unmarshal(input, &webSearchInput)
 	if err != nil {
 		return "", err
 	}
-	printMessage(fmt.Sprintf("Search(%s)", webSearchInput.Query))
+	onData(fmt.Sprintf("Search(%s)", webSearchInput.Query))
 	results, err := duckgo.Query(webSearchInput.Query, webSearchInput.N)
 	if err != nil {
 		return "", err
 	}
 	sb := strings.Builder{}
 	for _, result := range results {
-		sb.WriteString(fmt.Sprintf("%s. %s\n", result.Title, result.URL))
+		line := fmt.Sprintf("%s. %s", result.Title, result.URL)
+		onData(line)
+		sb.WriteString(line + "\n")
 	}
 	return sb.String(), nil
 }

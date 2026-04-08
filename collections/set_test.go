@@ -17,7 +17,7 @@ func TestNewSet(t *testing.T) {
 
 func TestNewSetFromSlice(t *testing.T) {
 	items := []string{"a", "b", "c", "a"}
-	s := NewSetFromSlice(items)
+	s := NewSetOf(items)
 
 	if s.Len() != 3 {
 		t.Errorf("NewSetFromSlice() length = %d, want 3", s.Len())
@@ -224,4 +224,4 @@ func TestSet_ToSeq(t *testing.T) {
 	if !items["a"] || !items["b"] || !items["c"] {
 		t.Error("ToSeq() missing items")
 	}
-} 
+}

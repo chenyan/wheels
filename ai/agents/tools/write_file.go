@@ -21,7 +21,7 @@ var WriteFileToolDef = Tool{
 	Function:    WriteFile,
 }
 
-func WriteFile(input json.RawMessage, printMessage func(message string)) (string, error) {
+func WriteFile(input json.RawMessage, onData func(data string)) (string, error) {
 	var writeFileInput WriteFileInput
 	err := json.Unmarshal(input, &writeFileInput)
 	if err != nil {
@@ -34,7 +34,7 @@ func WriteFile(input json.RawMessage, printMessage func(message string)) (string
 	if err != nil {
 		return "", err
 	}
-	printMessage(fmt.Sprintf("Write(%s) -> %d bytes", writeFileInput.Path, len(writeFileInput.Content)))
+	onData(fmt.Sprintf("Write(%s) -> %d bytes", writeFileInput.Path, len(writeFileInput.Content)))
 	err = os.WriteFile(safePath, []byte(writeFileInput.Content), 0644)
 	if err != nil {
 		return "", fmt.Errorf("failed to write file: %w", err)

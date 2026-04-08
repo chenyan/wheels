@@ -33,13 +33,13 @@ func GenerateSkillToolDef(skillLoader *skills.Loader) Tool {
 		Description: prompts.LoadString(
 			SkillToolDescription, map[string]any{"skill_descriptions": skillLoader.GetDescriptions()}),
 		InputSchema: GenerateSchema[InjectSkillInput](),
-		Function: func(input json.RawMessage, printMessage func(message string)) (string, error) {
-			return InjectSkill(skillLoader, input, printMessage)
+		Function: func(input json.RawMessage, onData func(data string)) (string, error) {
+			return InjectSkill(skillLoader, input, onData)
 		},
 	}
 }
 
-func InjectSkill(loader *skills.Loader, input json.RawMessage, printMessage func(message string)) (string, error) {
+func InjectSkill(loader *skills.Loader, input json.RawMessage, onData func(data string)) (string, error) {
 	var skillInput InjectSkillInput
 	err := json.Unmarshal(input, &skillInput)
 	if err != nil {

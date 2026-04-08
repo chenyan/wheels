@@ -13,14 +13,16 @@ func NewSet[T comparable]() *Set[T] {
 	return &Set[T]{items: make(map[T]struct{})}
 }
 
-func NewSetFromSlice[T comparable](items []T) *Set[T] {
+func NewSetOf[T comparable](items ...T) *Set[T] {
 	set := NewSet[T]()
-	set.Add(items...)
+	for _, item := range items {
+		set.Add(item)
+	}
 	return set
 }
 
 func (s *Set[T]) Add(items ...T) {
-	for _, item := range items {	
+	for _, item := range items {
 		s.items[item] = struct{}{}
 	}
 }
@@ -89,7 +91,7 @@ func (s *Set[T]) IsSuperset(other *Set[T]) bool {
 
 func (s *Set[T]) IsDisjoint(other *Set[T]) bool {
 	return s.Intersection(other).IsEmpty()
-}	
+}
 
 func (s *Set[T]) ToSlice() []T {
 	slice := make([]T, 0, len(s.items))
@@ -108,4 +110,3 @@ func (s *Set[T]) ToSeq() iter.Seq[T] {
 		}
 	}
 }
-

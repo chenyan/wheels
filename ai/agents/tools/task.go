@@ -10,7 +10,7 @@ func GenerateTaskToolDef(agentDescriptions string) Tool {
 		Name:        "task",
 		Description: fmt.Sprintf("Spawn a subagent for a focused subtask.\n\nAgents:\n%s", agentDescriptions),
 		InputSchema: GenerateSchema[TaskInput](),
-		Function:    func(input json.RawMessage, printMessage func(message string)) (string, error) { return "", nil },
+		Function:    func(input json.RawMessage, onData func(data string)) (string, error) { return "", nil },
 	}
 }
 
