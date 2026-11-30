@@ -26,8 +26,8 @@ func StripHitlMarkers(s string) string {
 			return s
 		}
 		endPos := start + len(hitlTagOpen) + end + len(hitlTagClose)
-		before := strings.TrimRight(s[:start], " \t")
-		after := strings.TrimLeft(s[endPos:], " \t\n")
+		before := strings.TrimRight(s[:start], " \t\r\n")
+		after := strings.TrimLeft(s[endPos:], " \t\r\n")
 		if before != "" && after != "" {
 			s = before + "\n\n" + after
 		} else {

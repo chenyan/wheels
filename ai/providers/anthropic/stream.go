@@ -15,7 +15,7 @@ func (c *Client) Stream(ctx context.Context, req *ai.Gen) (ai.StreamReader, erro
 	if err != nil {
 		return nil, err
 	}
-	params, err := buildParams(req, system, msgs)
+	params, err := buildParams(req, system, msgs, c.DefaultMaxTokens)
 	if err != nil {
 		return nil, err
 	}
@@ -24,24 +24,45 @@ func (c *Client) Stream(ctx context.Context, req *ai.Gen) (ai.StreamReader, erro
 }
 
 type streamReader struct {
-	stream     *ssestream.Stream[claude.MessageStreamEventUnion]
-	acc        claude.Message
-	pending    []ai.StreamEvent
-	finished   bool
-	lastToolID string
+	stream      *ssestream.Stream[claude.MessageStreamEventUnion]
+	acc         claude.Message
+	pending     []ai.StreamEvent
+	finished    bool
+	closed      bool
+	lastToolID  string
 	inToolBlock bool
+}
+
+func (r *streamReader) Close() error {
+	r.finished = true
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	if r.stream != nil {
+		return r.stream.Close()
+	}
+	return nil
+}
+
+func (r *streamReader) closeUnderlying() {
+	if r.closed {
+		return
+	}
+	r.closed = true
+	if r.stream != nil {
+		_ = r.stream.Close()
+	}
 }
 
 func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 	for {
 		select {
 		case <-ctx.Done():
+			r.finished = true
+			r.closeUnderlying()
 			return ai.StreamEvent{}, ctx.Err()
 		default:
-		}
-
-		if r.finished {
-			return ai.StreamEvent{}, io.EOF
 		}
 
 		if len(r.pending) > 0 {
@@ -49,11 +70,17 @@ func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 			r.pending = r.pending[1:]
 			if ev.Kind == ai.StreamKindFinish {
 				r.finished = true
+				r.closeUnderlying()
 			}
 			return ev, nil
 		}
 
+		if r.finished {
+			return ai.StreamEvent{}, io.EOF
+		}
+
 		if !r.stream.Next() {
+			r.closeUnderlying()
 			if err := r.stream.Err(); err != nil {
 				r.finished = true
 				return ai.StreamEvent{Kind: ai.StreamKindError, Err: err}, nil
@@ -75,6 +102,8 @@ func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 
 		ev := r.stream.Current()
 		if err := r.acc.Accumulate(ev); err != nil {
+			r.finished = true
+			r.closeUnderlying()
 			return ai.StreamEvent{Kind: ai.StreamKindError, Err: err}, nil
 		}
 
@@ -82,6 +111,7 @@ func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 		case claude.MessageStopEvent:
 			out := messageToGenOut(&r.acc)
 			r.finished = true
+			r.closeUnderlying()
 			return ai.StreamEvent{
 				Kind: ai.StreamKindFinish,
 				Finish: &ai.StreamFinish{
@@ -98,7 +128,7 @@ func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 				return ai.StreamEvent{
 					Kind:       ai.StreamKindToolCallStart,
 					ToolCallID: tu.ID,
-					ToolName:   tu.Name,
+					ToolName:   ai.SanitizeToolName(tu.Name),
 				}, nil
 			}
 		case claude.ContentBlockDeltaEvent:
@@ -106,6 +136,10 @@ func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 			case claude.TextDelta:
 				if d.Text != "" {
 					return ai.StreamEvent{Kind: ai.StreamKindTextDelta, Text: d.Text}, nil
+				}
+			case claude.ThinkingDelta:
+				if d.Thinking != "" {
+					return ai.StreamEvent{Kind: ai.StreamKindThinkingDelta, Thinking: d.Thinking}, nil
 				}
 			case claude.InputJSONDelta:
 				if d.PartialJSON != "" {

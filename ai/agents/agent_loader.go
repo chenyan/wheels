@@ -2,6 +2,7 @@ package agents
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,8 @@ type AgentLoader struct {
 	Dir    string
 	Vars   map[string]any
 	Agents map[string]*Agent
+	// WorkdirResolver 若非空，加载每个 agent 时先调用并将返回的绝对路径写入该次加载所用的 Vars["workdir"]（Vars 的副本），用于按 agent 区分模板变量。
+	WorkdirResolver func(agentStem string) (string, error)
 }
 
 func NewAgentLoader(dir string, vars map[string]any) *AgentLoader {
@@ -36,7 +39,19 @@ func (l *AgentLoader) Load() error {
 		}
 		stem := strings.TrimSuffix(name, filepath.Ext(name))
 		path := filepath.Join(l.Dir, name)
-		a, err := NewFromFile(path, l.Vars)
+		loadVars := l.Vars
+		if l.WorkdirResolver != nil {
+			wd, err := l.WorkdirResolver(stem)
+			if err != nil {
+				return fmt.Errorf("agents: workdir for %q: %w", stem, err)
+			}
+			loadVars = maps.Clone(l.Vars)
+			if loadVars == nil {
+				loadVars = map[string]any{}
+			}
+			loadVars["workdir"] = wd
+		}
+		a, err := NewFromFile(path, loadVars)
 		if err != nil {
 			return fmt.Errorf("agents: load %q: %w", path, err)
 		}

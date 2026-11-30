@@ -82,7 +82,19 @@ func (s *Skill) GetContent() string {
 	sb.WriteString(fmt.Sprintf("# Skill: %s\n\n%s", s.Name, s.Body))
 
 	rcs := []string{}
-	for folder, label := range Resources {
+	resourceOrder := []struct {
+		folder string
+		label  string
+	}{
+		{folder: "scripts", label: Resources["scripts"]},
+		{folder: "references", label: Resources["references"]},
+		{folder: "assets", label: Resources["assets"]},
+	}
+	for _, entry := range resourceOrder {
+		folder, label := entry.folder, entry.label
+		if label == "" {
+			continue
+		}
 		folderPath := filepath.Join(s.Dir, folder)
 		if _, err := os.Stat(folderPath); os.IsNotExist(err) {
 			continue

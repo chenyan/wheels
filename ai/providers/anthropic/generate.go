@@ -12,7 +12,7 @@ func (c *Client) Generate(ctx context.Context, req *ai.Gen) (*ai.GenOut, error) 
 	if err != nil {
 		return nil, err
 	}
-	params, err := buildParams(req, system, msgs)
+	params, err := buildParams(req, system, msgs, c.DefaultMaxTokens)
 	if err != nil {
 		return nil, err
 	}

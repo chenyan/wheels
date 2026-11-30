@@ -2,25 +2,58 @@ package session
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/chenyan/wheels/ai"
 )
 
-// FileStore 将会话存为 Dir 下 <id>.jsonl（首行 meta，后续每行一条消息）。
+// FileStore 将会话存为 Dir 下 yyyyMMdd-HH-mm_<id>.jsonl（首行 meta，后续每行一条消息）。
+// 仍兼容旧版 <id>.jsonl 与 <id>.json。
 type FileStore struct {
 	Dir string
+	mu  sync.Mutex
 }
 
 func (f *FileStore) path(id string) string {
 	return filepath.Join(f.Dir, id+".jsonl")
+}
+
+// prefixedPath 新会话首次落盘时的文件名（前缀取自 CreatedAt UTC）。
+func (f *FileStore) prefixedPath(s *Session) string {
+	base := s.CreatedAt.UTC().Format("20060102-15-04") + "_" + s.ID + ".jsonl"
+	return filepath.Join(f.Dir, base)
+}
+
+// resolveExistingJSONL 返回已存在的 jsonl 路径：优先 <id>.jsonl，否则匹配 *_<id>.jsonl。
+func (f *FileStore) resolveExistingJSONL(id string) (string, error) {
+	legacy := f.path(id)
+	if fi, err := os.Stat(legacy); err == nil && !fi.IsDir() {
+		return legacy, nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	matches, err := filepath.Glob(filepath.Join(f.Dir, "*_"+id+".jsonl"))
+	if err != nil {
+		return "", err
+	}
+	switch len(matches) {
+	case 0:
+		return "", ErrNotFound
+	case 1:
+		return matches[0], nil
+	default:
+		return "", fmt.Errorf("%w: multiple jsonl files for id %s", ErrCorruptData, id)
+	}
 }
 
 func (f *FileStore) legacyPath(id string) string {
@@ -29,11 +62,28 @@ func (f *FileStore) legacyPath(id string) string {
 
 // Load 读取 .jsonl（首行 meta + 后续消息行）；若不存在则回退读取旧 .json。
 func (f *FileStore) Load(ctx context.Context, id string) (*Session, error) {
-	_ = ctx
-	p := f.path(id)
-	file, err := os.Open(p)
-	if err != nil {
-		if !os.IsNotExist(err) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateID(id); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, rerr := f.resolveExistingJSONL(id)
+	if rerr != nil && !errors.Is(rerr, ErrNotFound) {
+		return nil, rerr
+	}
+	if errors.Is(rerr, ErrNotFound) {
+		p = ""
+	}
+	var file *os.File
+	var err error
+	if p != "" {
+		file, err = os.Open(p)
+	}
+	if p == "" || err != nil {
+		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 		legacy, lerr := os.ReadFile(f.legacyPath(id))
@@ -80,14 +130,23 @@ func (f *FileStore) Load(ctx context.Context, id string) (*Session, error) {
 
 // Save 首次写入创建 jsonl 文件；后续仅追加新增消息行。
 func (f *FileStore) Save(ctx context.Context, s *Session) error {
-	_ = ctx
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(f.Dir, 0o755); err != nil {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := os.MkdirAll(f.Dir, 0o700); err != nil {
 		return err
 	}
-	path := f.path(s.ID)
+	path, err := f.resolveExistingJSONL(s.ID)
+	if errors.Is(err, ErrNotFound) {
+		path = f.prefixedPath(s)
+	} else if err != nil {
+		return err
+	}
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return f.writeNewJSONL(path, s)
 	} else if err != nil {
@@ -157,7 +216,7 @@ func (f *FileStore) writeNewJSONL(path string, s *Session) error {
 		_ = os.Remove(tmpPath)
 		return cerr
 	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -183,14 +242,19 @@ func (f *FileStore) appendNewMessages(path string, s *Session) error {
 	}
 	existing := len(existingMsgs)
 	msgs := s.Messages()
-	if existing > len(msgs) {
-		// 已有文件比内存更多，回退为全量重写，避免丢数据或写出倒退状态。
+	metaChanged := meta.UID != s.UID ||
+		meta.Title != s.Title ||
+		meta.AgentName != s.AgentName ||
+		meta.Workdir != s.Workdir
+	if metaChanged || existing > len(msgs) || !messagesPrefixEqual(existingMsgs, msgs[:existing]) {
+		// 元数据变更、历史长度收缩或前缀内容已改写（例如 AutoCompact / SetMessages / HITL 剥离），
+		// 统一走原子全量重写，保证磁盘状态与内存完全一致。
 		return f.writeNewJSONL(path, s)
 	}
 	if existing == len(msgs) {
 		return nil
 	}
-	af, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	af, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -215,17 +279,42 @@ func (f *FileStore) appendNewMessages(path string, s *Session) error {
 	return bw.Flush()
 }
 
+func messagesPrefixEqual(a, b []ai.ModelMessage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ab, err1 := MarshalMessages(a)
+	bb, err2 := MarshalMessages(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
+}
+
+// readJSONLLine 读取一行（不限行长，支持超过 4MB 的工具结果或图片消息）。
+func readJSONLLine(br *bufio.Reader) ([]byte, error) {
+	line, err := br.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	line = bytes.TrimRight(line, "\r\n")
+	if errors.Is(err, io.EOF) && len(line) == 0 {
+		return nil, io.EOF
+	}
+	return line, nil
+}
+
 func decodeSessionJSONL(r io.Reader) (fileEnvelope, []ai.ModelMessage, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 1024), 4*1024*1024)
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return fileEnvelope{}, nil, err
+	br := bufio.NewReaderSize(r, 64*1024)
+	firstLine, err := readJSONLLine(br)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return fileEnvelope{}, nil, fmt.Errorf("%w: empty session jsonl", ErrCorruptData)
 		}
-		return fileEnvelope{}, nil, fmt.Errorf("%w: empty session jsonl", ErrCorruptData)
+		return fileEnvelope{}, nil, err
 	}
 	var meta fileEnvelope
-	if err := json.Unmarshal(sc.Bytes(), &meta); err != nil {
+	if err := json.Unmarshal(firstLine, &meta); err != nil {
 		return fileEnvelope{}, nil, fmt.Errorf("%w: %w", ErrCorruptData, err)
 	}
 	if meta.SchemaVersion > CurrentSchemaVersion {
@@ -238,13 +327,20 @@ func decodeSessionJSONL(r io.Reader) (fileEnvelope, []ai.ModelMessage, error) {
 		return fileEnvelope{}, nil, fmt.Errorf("%w: missing id", ErrCorruptData)
 	}
 	msgs := make([]ai.ModelMessage, 0, 16)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	for {
+		rawLine, err := readJSONLLine(br)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fileEnvelope{}, nil, err
+		}
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
 			continue
 		}
 		var w modelMessageWire
-		if err := json.Unmarshal([]byte(line), &w); err != nil {
+		if err := json.Unmarshal(line, &w); err != nil {
 			return fileEnvelope{}, nil, fmt.Errorf("%w: %w", ErrCorruptData, err)
 		}
 		m, err := w.toModel()
@@ -252,9 +348,6 @@ func decodeSessionJSONL(r io.Reader) (fileEnvelope, []ai.ModelMessage, error) {
 			return fileEnvelope{}, nil, err
 		}
 		msgs = append(msgs, m)
-	}
-	if err := sc.Err(); err != nil {
-		return fileEnvelope{}, nil, err
 	}
 	return meta, msgs, nil
 }
@@ -269,16 +362,16 @@ func readSessionMetaJSONL(path string) (Meta, error) {
 	if err != nil {
 		return Meta{}, err
 	}
-	sc := bufio.NewScanner(file)
-	sc.Buffer(make([]byte, 1024), 1024*1024)
-	if !sc.Scan() {
-		if err := sc.Err(); err != nil {
-			return Meta{}, err
+	br := bufio.NewReaderSize(file, 16*1024)
+	firstLine, err := readJSONLLine(br)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return Meta{}, fmt.Errorf("%w: empty session jsonl", ErrCorruptData)
 		}
-		return Meta{}, fmt.Errorf("%w: empty session jsonl", ErrCorruptData)
+		return Meta{}, err
 	}
 	var env fileEnvelope
-	if err := json.Unmarshal(sc.Bytes(), &env); err != nil {
+	if err := json.Unmarshal(firstLine, &env); err != nil {
 		return Meta{}, fmt.Errorf("%w: %w", ErrCorruptData, err)
 	}
 	if env.ID == "" {
@@ -297,8 +390,22 @@ func readSessionMetaJSONL(path string) (Meta, error) {
 
 // Delete 删除会话文件（优先 jsonl，也清理遗留 json）。
 func (f *FileStore) Delete(ctx context.Context, id string) error {
-	_ = ctx
-	err1 := os.Remove(f.path(id))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ValidateID(id); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var err1 error
+	if p, err := f.resolveExistingJSONL(id); err == nil {
+		err1 = os.Remove(p)
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	} else {
+		err1 = os.ErrNotExist
+	}
 	err2 := os.Remove(f.legacyPath(id))
 	if os.IsNotExist(err1) && os.IsNotExist(err2) {
 		return ErrNotFound
@@ -312,9 +419,13 @@ func (f *FileStore) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// List 扫描目录下 .jsonl / .json，解析元数据；按 UpdatedAt 降序。
+// List 扫描目录下 .jsonl / .json，解析元数据；按 UpdatedAt 降序（同 ID 优先保留 .jsonl）。
 func (f *FileStore) List(ctx context.Context, opt ListOptions) ([]Meta, error) {
-	_ = ctx
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	entries, err := os.ReadDir(f.Dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -322,15 +433,20 @@ func (f *FileStore) List(ctx context.Context, opt ListOptions) ([]Meta, error) {
 		}
 		return nil, err
 	}
-	var out []Meta
+	byID := make(map[string]Meta, len(entries))
+	isJSONL := make(map[string]bool, len(entries))
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if e.IsDir() {
 			continue
 		}
 		name := e.Name()
 		var (
-			id string
-			m  Meta
+			id    string
+			m     Meta
+			jsonl bool
 		)
 		fullPath := filepath.Join(f.Dir, name)
 		switch {
@@ -343,6 +459,7 @@ func (f *FileStore) List(ctx context.Context, opt ListOptions) ([]Meta, error) {
 			if err != nil {
 				continue
 			}
+			jsonl = true
 		case strings.HasSuffix(name, ".json"):
 			id = strings.TrimSuffix(name, ".json")
 			if id == "" {
@@ -375,6 +492,14 @@ func (f *FileStore) List(ctx context.Context, opt ListOptions) ([]Meta, error) {
 		if opt.UID != "" && m.UID != opt.UID {
 			continue
 		}
+		if prevJSONL, exists := isJSONL[m.ID]; exists && prevJSONL && !jsonl {
+			continue
+		}
+		byID[m.ID] = m
+		isJSONL[m.ID] = jsonl
+	}
+	out := make([]Meta, 0, len(byID))
+	for _, m := range byID {
 		out = append(out, m)
 	}
 	sort.Slice(out, func(i, j int) bool {

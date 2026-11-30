@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
@@ -73,7 +74,7 @@ func TestUseSandboxCallsInterface(t *testing.T) {
 	DefaultBashSandbox = rs
 
 	raw := []byte(`{"command":"true","use_sandbox":true}`)
-	_, err := Bash(raw, func(string) {})
+	_, err := Bash(context.Background(), raw, func(string) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,8 +89,67 @@ func TestUseSandboxFalseDoesNotRequireSandbox(t *testing.T) {
 	DefaultBashSandbox = nil
 
 	raw := []byte(`{"command":"true","use_sandbox":false}`)
-	_, err := Bash(raw, func(string) {})
+	_, err := Bash(context.Background(), raw, func(string) {})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBash_LargeOutputDoesNotDeadlock(t *testing.T) {
+	oldMax := MaxOutputBytes
+	oldTimeout := Timeout
+	defer func() {
+		MaxOutputBytes = oldMax
+		Timeout = oldTimeout
+	}()
+	MaxOutputBytes = 4096
+	Timeout = 5 * time.Second
+
+	// Produce ~256KB (> 64KB kernel pipe buffer and >> MaxOutputBytes).
+	// Before the limitWriter fix, streamPipe stopped reading and child deadlocked until Timeout.
+	start := time.Now()
+	out, err := Bash(context.Background(), []byte(`{"command":"head -c 262144 /dev/zero | tr '\\0' 'A'"}`), nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error (elapsed %v): %v", elapsed, err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("command took too long (%v), possible pipe stall", elapsed)
+	}
+	if !strings.Contains(out, "... (output truncated)") {
+		t.Fatalf("expected truncation marker in output (len=%d)", len(out))
+	}
+}
+
+func TestBash_StdinEnvAllowlist(t *testing.T) {
+	t.Setenv("TEST_SECRET_TOKEN_XYZ", "super-secret")
+	oldAllow := AllowedStdinEnvVars
+	defer func() { AllowedStdinEnvVars = oldAllow }()
+	AllowedStdinEnvVars = map[string]bool{}
+
+	if _, err := Bash(context.Background(), []byte(`{"command":"cat","stdin":"@env:TEST_SECRET_TOKEN_XYZ"}`), nil); err == nil {
+		t.Fatal("expected @env:TEST_SECRET_TOKEN_XYZ to be rejected by default")
+	}
+
+	AllowedStdinEnvVars = map[string]bool{"TEST_SECRET_TOKEN_XYZ": true}
+	out, err := Bash(context.Background(), []byte(`{"command":"cat","stdin":"@env:TEST_SECRET_TOKEN_XYZ"}`), nil)
+	if err != nil {
+		t.Fatalf("expected allowlisted @env to succeed, got %v", err)
+	}
+	if strings.TrimSpace(out) != "super-secret" {
+		t.Fatalf("unexpected output: %q", out)
+	}
+}
+
+func TestBash_StripsSensitiveEnvFromChild(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-test-secret-value")
+	t.Setenv("CUSTOM_SAFE_VAR", "visible-value")
+
+	out, err := Bash(context.Background(), []byte(`{"command":"printf '%s|%s' \"$OPENAI_API_KEY\" \"$CUSTOM_SAFE_VAR\""}`), nil)
+	if err != nil {
+		t.Fatalf("bash failed: %v", err)
+	}
+	if out != "|visible-value" {
+		t.Fatalf("expected OPENAI_API_KEY to be stripped, got %q", out)
 	}
 }

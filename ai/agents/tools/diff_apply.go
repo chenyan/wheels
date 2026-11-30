@@ -2,10 +2,11 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"strings"
 
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
@@ -23,40 +24,80 @@ type DiffApplyInput struct {
 	Diff string `json:"diff" jsonschema_description:"The diff to apply to the file."`
 }
 
-func DiffApply(input json.RawMessage, onData func(data string)) (string, error) {
-	diffApplyInput, err := ParseInput[DiffApplyInput](input)
+func DiffApply(ctx context.Context, input json.RawMessage, onData func(data string)) (string, error) {
+	return defaultToolbox().DiffApply(ctx, input, onData)
+}
+
+func (tb *Toolbox) DiffApply(ctx context.Context, input json.RawMessage, onData func(data string)) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	diffApplyInput, err := ParseInput[DiffApplyInput](msgOrEmpty(input))
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(diffApplyInput.Path) == "" {
+		return "", errors.New("path must be provided")
+	}
+
+	root, absWD, err := openWorkdirRoot(tb.cfg.Workdir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	relPath, err := resolveRelPathInRoot(absWD, diffApplyInput.Path)
 	if err != nil {
 		return "", err
 	}
 
-	onData(fmt.Sprintf("DiffApply(%s)", diffApplyInput.Path))
-	files, _, err := gitdiff.Parse(strings.NewReader(diffApplyInput.Diff))
+	emitData(onData, fmt.Sprintf("DiffApply(%s)", diffApplyInput.Path))
+	patchFiles, _, err := gitdiff.Parse(strings.NewReader(diffApplyInput.Diff))
 	if err != nil {
 		return "", err
 	}
 
-	if len(files) != 1 {
+	if len(patchFiles) == 0 {
+		return "", errors.New("diff contains no file patches")
+	}
+	if len(patchFiles) > 1 {
 		return "", errors.New("diff contains multiple files")
 	}
 
-	if files[0].OldName != diffApplyInput.Path {
-		return "", errors.New("diff does not apply to the given file: " + files[0].OldName + " != " + diffApplyInput.Path)
+	if patchFiles[0].OldName != diffApplyInput.Path {
+		return "", errors.New("diff does not apply to the given file: " + patchFiles[0].OldName + " != " + diffApplyInput.Path)
 	}
 
-	src, err := os.Open(diffApplyInput.Path)
+	src, err := root.Open(relPath)
 	if err != nil {
 		return "", err
+	}
+	perm := fs.FileMode(0o644)
+	if info, statErr := src.Stat(); statErr == nil {
+		perm = info.Mode().Perm()
 	}
 
 	var out bytes.Buffer
-	err = gitdiff.Apply(&out, src, files[0])
-	if err != nil {
-		return "", err
+	applyErr := gitdiff.Apply(&out, src, patchFiles[0])
+	closeErr := src.Close()
+	if applyErr != nil {
+		return "", applyErr
+	}
+	if closeErr != nil {
+		return "", closeErr
 	}
 
-	err = os.WriteFile(diffApplyInput.Path, out.Bytes(), 0644)
-	if err != nil {
+	if err := writeRootFileAtomic(root, relPath, out.Bytes(), perm); err != nil {
 		return "", err
 	}
 	return "Ok", nil
+}
+
+func msgOrEmpty(b json.RawMessage) json.RawMessage {
+	if len(b) == 0 {
+		return json.RawMessage("{}")
+	}
+	return b
 }

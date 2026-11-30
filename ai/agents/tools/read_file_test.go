@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -48,7 +49,7 @@ func TestReadFile_onlyPath(t *testing.T) {
 		_ = os.Chdir(wd)
 	})
 
-	out, err := ReadFile(json.RawMessage(`{"path":"f.txt"}`), func(string) {})
+	out, err := ReadFile(context.Background(), json.RawMessage(`{"path":"f.txt"}`), func(string) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func TestReadFile_offsetZeroLimitZero(t *testing.T) {
 		_ = os.Chdir(wd)
 	})
 
-	out, err := ReadFile(json.RawMessage(`{"path":"f.txt","offset":0,"limit":0}`), func(string) {})
+	out, err := ReadFile(context.Background(), json.RawMessage(`{"path":"f.txt","offset":0,"limit":0}`), func(string) {})
 	if err != nil {
 		t.Fatal(err)
 	}

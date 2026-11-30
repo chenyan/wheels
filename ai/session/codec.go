@@ -12,6 +12,7 @@ const (
 	partTypeImage      = "image"
 	partTypeToolCall   = "tool_call"
 	partTypeToolResult = "tool_result"
+	partTypeThinking   = "thinking"
 )
 
 // MarshalMessages 将消息列表序列化为 JSON（用于文件体或 messages_json 列）。
@@ -45,9 +46,10 @@ func UnmarshalMessages(data []byte) ([]ai.ModelMessage, error) {
 }
 
 type modelMessageWire struct {
-	Role  ai.Role           `json:"role"`
-	Name  string            `json:"name,omitempty"`
-	Parts []contentPartWire `json:"parts"`
+	Role         ai.Role           `json:"role"`
+	Name         string            `json:"name,omitempty"`
+	CacheControl string            `json:"cache_control,omitempty"`
+	Parts        []contentPartWire `json:"parts"`
 }
 
 type contentPartWire struct {
@@ -56,16 +58,19 @@ type contentPartWire struct {
 	Text       string          `json:"text,omitempty"`
 	URL        string          `json:"url,omitempty"`
 	Detail     string          `json:"detail,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	ToolName  string          `json:"tool_name,omitempty"`
+	ID         string          `json:"id,omitempty"`
+	ToolName   string          `json:"tool_name,omitempty"`
 	Arguments  json.RawMessage `json:"arguments,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 	Content    string          `json:"content,omitempty"`
 	IsError    bool            `json:"is_error,omitempty"`
+	Thinking   string          `json:"thinking,omitempty"`
+	Signature  string          `json:"signature,omitempty"`
+	Redacted   bool            `json:"redacted,omitempty"`
 }
 
 func toWire(m ai.ModelMessage) (modelMessageWire, error) {
-	w := modelMessageWire{Role: m.Role, Name: m.Name, Parts: make([]contentPartWire, 0, len(m.Parts))}
+	w := modelMessageWire{Role: m.Role, Name: m.Name, CacheControl: m.CacheControl, Parts: make([]contentPartWire, 0, len(m.Parts))}
 	for _, p := range m.Parts {
 		switch v := p.(type) {
 		case ai.TextPart:
@@ -86,6 +91,13 @@ func toWire(m ai.ModelMessage) (modelMessageWire, error) {
 				Content:    v.Content,
 				IsError:    v.IsError,
 			})
+		case ai.ThinkingPart:
+			w.Parts = append(w.Parts, contentPartWire{
+				Type:      partTypeThinking,
+				Thinking:  v.Thinking,
+				Signature: v.Signature,
+				Redacted:  v.Redacted,
+			})
 		default:
 			return modelMessageWire{}, fmt.Errorf("session: unknown ContentPart type %T", p)
 		}
@@ -94,7 +106,7 @@ func toWire(m ai.ModelMessage) (modelMessageWire, error) {
 }
 
 func (w *modelMessageWire) toModel() (ai.ModelMessage, error) {
-	m := ai.ModelMessage{Role: w.Role, Name: w.Name, Parts: make([]ai.ContentPart, 0, len(w.Parts))}
+	m := ai.ModelMessage{Role: w.Role, Name: w.Name, CacheControl: w.CacheControl, Parts: make([]ai.ContentPart, 0, len(w.Parts))}
 	for _, p := range w.Parts {
 		switch p.Type {
 		case partTypeText:
@@ -103,8 +115,8 @@ func (w *modelMessageWire) toModel() (ai.ModelMessage, error) {
 			m.Parts = append(m.Parts, ai.ImagePart{URL: p.URL, Detail: p.Detail})
 		case partTypeToolCall:
 			args := p.Arguments
-			if args == nil {
-				args = json.RawMessage("null")
+			if len(args) == 0 {
+				args = json.RawMessage("{}")
 			}
 			m.Parts = append(m.Parts, ai.ToolCallPart{ID: p.ID, Name: p.ToolName, Arguments: args})
 		case partTypeToolResult:
@@ -112,6 +124,12 @@ func (w *modelMessageWire) toModel() (ai.ModelMessage, error) {
 				ToolCallID: p.ToolCallID,
 				Content:    p.Content,
 				IsError:    p.IsError,
+			})
+		case partTypeThinking:
+			m.Parts = append(m.Parts, ai.ThinkingPart{
+				Thinking:  p.Thinking,
+				Signature: p.Signature,
+				Redacted:  p.Redacted,
 			})
 		default:
 			return ai.ModelMessage{}, fmt.Errorf("%w: unknown part type %q", ErrCorruptData, p.Type)

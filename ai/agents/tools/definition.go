@@ -1,20 +1,22 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 
-	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/chenyan/wheels/ai"
 	"github.com/invopop/jsonschema"
 )
 
+// ToolFunc 是工具执行的标准签名，接收 context.Context 以支持取消与超时控制。
+type ToolFunc func(ctx context.Context, input json.RawMessage, onData func(data string)) (string, error)
+
 type Tool struct {
-	Name        string                                                                         `json:"name"`
-	Description string                                                                         `json:"description"`
-	InputSchema json.RawMessage                                                                `json:"input_schema"`
-	FuncName    string                                                                         `json:"func_name"`
-	Function    func(input json.RawMessage, onData func(data string)) (string, error) // (result, error)
-	toolParam   anthropic.ToolUnionParam
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema"`
+	FuncName    string          `json:"func_name"`
+	Function    ToolFunc        `json:"-"`
 }
 
 func GenerateSchema[T any]() json.RawMessage {
@@ -49,4 +51,10 @@ func ParseInput[T any](msg json.RawMessage) (*T, error) {
 		return nil, err
 	}
 	return &input, nil
+}
+
+func emitData(onData func(string), data string) {
+	if onData != nil {
+		onData(data)
+	}
 }

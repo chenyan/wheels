@@ -91,6 +91,9 @@ func buildChatParams(req *ai.Gen, system string, msgs []ai.ModelMessage) (oai.Ch
 	if req.TopP != nil {
 		p.TopP = param.NewOpt(*req.TopP)
 	}
+	if strings.TrimSpace(req.ReasoningEffort) != "" {
+		p.ReasoningEffort = shared.ReasoningEffort(strings.TrimSpace(req.ReasoningEffort))
+	}
 	if len(req.StopSequences) == 1 {
 		p.Stop = oai.ChatCompletionNewParamsStopUnion{OfString: param.NewOpt(req.StopSequences[0])}
 	} else if len(req.StopSequences) > 1 {
@@ -176,13 +179,20 @@ func assistantMessageFromParts(parts []ai.ContentPart) (*oai.ChatCompletionAssis
 		switch v := p.(type) {
 		case ai.TextPart:
 			textBuf.WriteString(v.Text)
+		case ai.ThinkingPart:
+			// OpenAI Chat Completions does not accept Anthropic thinking blocks in assistant history; ignore for cross-provider portability.
+			continue
 		case ai.ToolCallPart:
+			args := strings.TrimSpace(string(v.Arguments))
+			if args == "" {
+				args = "{}"
+			}
 			calls = append(calls, oai.ChatCompletionMessageToolCallParam{
 				ID:   v.ID,
 				Type: constant.Function("function"),
 				Function: oai.ChatCompletionMessageToolCallFunctionParam{
 					Name:      v.Name,
-					Arguments: string(v.Arguments),
+					Arguments: args,
 				},
 			})
 		default:
@@ -215,7 +225,7 @@ func completionToGenOut(chat *oai.ChatCompletion) *ai.GenOut {
 		args := json.RawMessage(tc.Function.Arguments)
 		parts = append(parts, ai.ToolCallPart{
 			ID:        tc.ID,
-			Name:      tc.Function.Name,
+			Name:      ai.SanitizeToolName(tc.Function.Name),
 			Arguments: args,
 		})
 	}
@@ -226,9 +236,11 @@ func completionToGenOut(chat *oai.ChatCompletion) *ai.GenOut {
 		Message:      mm,
 		FinishReason: finishReasonOpenAI(ch.FinishReason),
 		Usage: ai.Usage{
-			PromptTokens:     chat.Usage.PromptTokens,
-			CompletionTokens: chat.Usage.CompletionTokens,
-			TotalTokens:      chat.Usage.TotalTokens,
+			PromptTokens:         chat.Usage.PromptTokens,
+			CompletionTokens:     chat.Usage.CompletionTokens,
+			TotalTokens:          chat.Usage.TotalTokens,
+			CacheReadInputTokens: chat.Usage.PromptTokensDetails.CachedTokens,
+			ReasoningTokens:      chat.Usage.CompletionTokensDetails.ReasoningTokens,
 		},
 		Raw: chat,
 	}

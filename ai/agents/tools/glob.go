@@ -1,17 +1,19 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
-	"github.com/chenyan/wheels/files"
 )
 
 // GlobInput matches Cursor/Claude style Glob tools: pattern + optional path.
@@ -33,6 +35,11 @@ const (
 	globMaxResults = 100
 )
 
+var defaultIgnoredDirs = map[string]bool{
+	".git":         true,
+	"node_modules": true,
+}
+
 type globMatch struct {
 	path    string
 	modTime time.Time
@@ -43,15 +50,30 @@ func normalizeGlobPattern(pat string) string {
 	if pat == "" {
 		return ""
 	}
-	// Match Cursor's behavior: patterns not starting with "**/" search recursively.
-	// If user already supplied "**/" (or an absolute-ish prefix), keep as is.
 	if strings.HasPrefix(pat, "**/") {
 		return pat
 	}
 	return "**/" + pat
 }
 
-func Glob(msg json.RawMessage, onData func(data string)) (string, error) {
+func shouldSkipDir(dirName, rawPattern string) bool {
+	if !defaultIgnoredDirs[dirName] {
+		return false
+	}
+	return !strings.Contains(rawPattern, dirName)
+}
+
+func Glob(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	return defaultToolbox().Glob(ctx, msg, onData)
+}
+
+func (tb *Toolbox) Glob(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	in, err := ParseInput[GlobInput](msg)
 	if err != nil {
 		return "", err
@@ -61,54 +83,87 @@ func Glob(msg json.RawMessage, onData func(data string)) (string, error) {
 		return "", errors.New("pattern must be provided")
 	}
 
-	root := "."
-	if strings.TrimSpace(in.Path) != "" {
-		// Constrain to workspace (same safety model as read_file/edit_file/write_file).
-		safe, err := files.SafePath(in.Path, Workdir)
-		if err != nil {
-			return "", err
-		}
-		root = safe
-	}
-
-	st, err := os.Stat(root)
-	if err != nil {
-		return "", fmt.Errorf("path does not exist: %s: %w", root, err)
-	}
-	if !st.IsDir() {
-		return "", fmt.Errorf("path is not a directory: %s", root)
-	}
-
-	start := time.Now()
-	onData(fmt.Sprintf("Glob(%s) in %s", in.Pattern, strings.TrimSpace(in.Path)))
-
-	// doublestar/v4 requires an fs.FS root plus a slash-based pattern.
-	// Returned matches are paths relative to root.
-	matches, err := doublestar.Glob(os.DirFS(root), filepath.ToSlash(pattern))
+	root, absWorkdir, err := openWorkdirRoot(tb.cfg.Workdir)
 	if err != nil {
 		return "", err
 	}
+	defer root.Close()
 
-	items := make([]globMatch, 0, len(matches))
-	for _, m := range matches {
-		absPath := filepath.Join(root, filepath.FromSlash(m))
-		info, statErr := os.Stat(absPath)
+	subRel := "."
+	if strings.TrimSpace(in.Path) != "" {
+		subRel, err = resolveRelPathInRoot(absWorkdir, in.Path)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	searchRoot := root
+	if subRel != "." {
+		st, statErr := root.Stat(subRel)
 		if statErr != nil {
-			continue
+			return "", fmt.Errorf("path does not exist: %s: %w", in.Path, statErr)
 		}
-		if info.IsDir() {
-			continue
+		if !st.IsDir() {
+			return "", fmt.Errorf("path is not a directory: %s", in.Path)
 		}
-		rel, relErr := filepath.Rel(Workdir, absPath)
-		if relErr != nil {
-			// Fall back to cleaned path; still useful for user.
-			rel = filepath.Clean(absPath)
+		opened, openErr := root.OpenRoot(subRel)
+		if openErr != nil {
+			return "", openErr
 		}
-		items = append(items, globMatch{path: rel, modTime: info.ModTime()})
+		defer opened.Close()
+		searchRoot = opened
+	}
+
+	start := time.Now()
+	emitData(onData, fmt.Sprintf("Glob(%s) in %s", in.Pattern, strings.TrimSpace(in.Path)))
+
+	fsys := searchRoot.FS()
+	slashPat := filepath.ToSlash(pattern)
+	items := make([]globMatch, 0, 32)
+
+	walkErr := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			// Skip unreadable entries (e.g. broken or escaping symlinks inside os.Root).
+			if errors.Is(walkErr, os.ErrPermission) || errors.Is(walkErr, fs.ErrNotExist) || strings.Contains(walkErr.Error(), "escapes from parent") {
+				return nil
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if p != "." && shouldSkipDir(d.Name(), in.Pattern) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		matched, matchErr := doublestar.Match(slashPat, p)
+		if matchErr != nil {
+			return matchErr
+		}
+		if !matched {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return nil
+		}
+		relFromWorkdir := p
+		if subRel != "." {
+			relFromWorkdir = path.Join(subRel, p)
+		}
+		items = append(items, globMatch{
+			path:    filepath.FromSlash(relFromWorkdir),
+			modTime: info.ModTime(),
+		})
+		return nil
+	})
+	if walkErr != nil {
+		return "", walkErr
 	}
 
 	sort.Slice(items, func(i, j int) bool {
-		// newest first; tie-breaker: path asc for stability
 		if items[i].modTime.Equal(items[j].modTime) {
 			return items[i].path < items[j].path
 		}
@@ -126,16 +181,16 @@ func Glob(msg json.RawMessage, onData func(data string)) (string, error) {
 		paths = append(paths, it.path)
 	}
 	if len(paths) == 0 {
-		onData("No files found")
+		emitData(onData, "No files found")
 		return "No files found", nil
 	}
 	if truncated {
 		paths = append(paths, "(Results are truncated. Consider using a more specific path or pattern.)")
 	}
 
-	onData(fmt.Sprintf("Found %d files in %dms", len(items), time.Since(start).Milliseconds()))
+	emitData(onData, fmt.Sprintf("Found %d files in %dms", len(items), time.Since(start).Milliseconds()))
 	for _, p := range paths {
-		onData(p)
+		emitData(onData, p)
 	}
 	return strings.Join(paths, "\n"), nil
 }

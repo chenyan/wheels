@@ -1,11 +1,10 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/chenyan/wheels/files"
 )
 
 var (
@@ -26,40 +25,61 @@ var ReadFileToolDef = Tool{
 	Function:    ReadFile,
 }
 
-// resolveReadLineRange maps offset/limit to inclusive 1-based [from,to] for ReadTextLines.
+// resolveReadLineRange maps offset/limit to inclusive 1-based [from,to].
 func resolveReadLineRange(p ReadFileInput) (from, to int) {
+	return resolveReadLineRangeWithCap(p, ReadMaxLines)
+}
+
+func resolveReadLineRangeWithCap(p ReadFileInput, maxLines int) (from, to int) {
+	if maxLines <= 0 {
+		maxLines = 1000
+	}
 	offset := max(p.Offset, 0)
 	limit := p.Limit
 	if limit <= 0 {
-		limit = ReadMaxLines
+		limit = maxLines
 	}
-	if limit > ReadMaxLines {
-		limit = ReadMaxLines
+	if limit > maxLines {
+		limit = maxLines
 	}
 	from = offset + 1
 	to = from + limit - 1
 	return from, to
 }
 
-func ReadFile(msg json.RawMessage, onData func(data string)) (string, error) {
+func ReadFile(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	return defaultToolbox().ReadFile(ctx, msg, onData)
+}
+
+func (tb *Toolbox) ReadFile(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	input, err := ParseInput[ReadFileInput](msg)
 	if err != nil {
 		return "", err
 	}
-	safePath, err := files.SafePath(input.Path, Workdir)
+	root, absWD, err := openWorkdirRoot(tb.cfg.Workdir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	relPath, err := resolveRelPathInRoot(absWD, input.Path)
 	if err != nil {
 		return "", err
 	}
 
-	from, to := resolveReadLineRange(*input)
-
-	lines, err := files.ReadTextLines(safePath, from, to)
+	from, to := resolveReadLineRangeWithCap(*input, tb.cfg.ReadMaxLines)
+	lines, err := readRootTextLines(root, relPath, from, to)
 	if err != nil {
 		return "", err
 	}
-	onData(fmt.Sprintf("Read(%s: L%d-%d) -> %d lines", input.Path, from, to, len(lines)))
+	emitData(onData, fmt.Sprintf("Read(%s: L%d-%d) -> %d lines", input.Path, from, to, len(lines)))
 	for _, line := range lines {
-		onData(line)
+		emitData(onData, line)
 	}
 	return strings.Join(lines, "\n"), nil
 }

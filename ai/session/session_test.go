@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/chenyan/wheels/ai"
@@ -55,5 +56,29 @@ func TestSessionJSON_roundtrip(t *testing.T) {
 	}
 	if len(out.Messages()) != 1 {
 		t.Fatal(out.Messages())
+	}
+}
+
+func TestSession_ForkDeepCopiesPartsAndArguments(t *testing.T) {
+	orig := New()
+	orig.Append(ai.ModelMessage{
+		Role: ai.RoleAssistant,
+		Parts: []ai.ContentPart{
+			ai.ToolCallPart{ID: "c1", Name: "t", Arguments: json.RawMessage(`{"a":1}`)},
+		},
+	})
+	forked := orig.Fork()
+	fMsgs := forked.Messages()
+	tc := fMsgs[0].Parts[0].(ai.ToolCallPart)
+	tc.Arguments[0] = 'X'
+	fMsgs[0].Parts[0] = ai.TextPart{Text: "mutated"}
+
+	origMsgs := orig.Messages()
+	origTC, ok := origMsgs[0].Parts[0].(ai.ToolCallPart)
+	if !ok {
+		t.Fatalf("original Parts mutated: %+v", origMsgs[0].Parts)
+	}
+	if string(origTC.Arguments) != `{"a":1}` {
+		t.Fatalf("original Arguments mutated: %q", string(origTC.Arguments))
 	}
 }

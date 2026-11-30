@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,12 @@ import (
 	"github.com/chenyan/wheels/conv"
 	"github.com/chenyan/wheels/funcs/seqs"
 )
+
+// InputHandler handles interactive user input requests (decoupling core tools from terminal UI libraries).
+type InputHandler func(ctx context.Context, in TUIInputInput) (string, error)
+
+// DefaultInputHandler can be overridden by hosts (e.g. web/TUI/headless) to replace the default huh handler.
+var DefaultInputHandler InputHandler
 
 var TUIInputToolDef = Tool{
 	Name:        "tui_input",
@@ -40,7 +47,17 @@ func ValidateTUIInputInput(in *TUIInputInput) error {
 	}
 }
 
-func TUIInput(msg json.RawMessage, onData func(data string)) (string, error) {
+func TUIInput(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	return defaultToolbox().TUIInput(ctx, msg, onData)
+}
+
+func (tb *Toolbox) TUIInput(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	input, err := ParseInput[TUIInputInput](msg)
 	if err != nil {
 		return "", err
@@ -48,7 +65,16 @@ func TUIInput(msg json.RawMessage, onData func(data string)) (string, error) {
 	if err := ValidateTUIInputInput(input); err != nil {
 		return "", err
 	}
+	if tb.cfg.InputHandler != nil {
+		return tb.cfg.InputHandler(ctx, *input)
+	}
+	return huhInputHandler(ctx, *input)
+}
 
+func huhInputHandler(ctx context.Context, input TUIInputInput) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	switch strings.TrimSpace(input.Type) {
 	case "text":
 		return uiTextInput(input.Question)

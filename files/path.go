@@ -11,7 +11,11 @@ func SafePath(p string, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	absp, err := filepath.Abs(filepath.Join(dir, p))
+	candidate := p
+	if !filepath.IsAbs(p) {
+		candidate = filepath.Join(absdir, p)
+	}
+	absp, err := filepath.Abs(candidate)
 	if err != nil {
 		return "", err
 	}
@@ -22,5 +26,5 @@ func SafePath(p string, dir string) (string, error) {
 	if !filepath.IsLocal(rel) {
 		return "", errors.New("path is not in the directory")
 	}
-	return rel, nil
+	return absp, nil
 }

@@ -55,11 +55,22 @@ type ToolResultPart struct {
 
 func (ToolResultPart) isPart() {}
 
+// ThinkingPart 表示模型的内部思考/推理块（如 Claude Extended Thinking / Redacted Thinking）。
+// Signature 在 Anthropic 多轮工具调用回传历史时必须原样保留。
+type ThinkingPart struct {
+	Thinking  string
+	Signature string
+	Redacted  bool
+}
+
+func (ThinkingPart) isPart() {}
+
 // ModelMessage 单条对话消息；纯文本可只放 [TextPart]。
 type ModelMessage struct {
-	Role  Role
-	Name  string
-	Parts []ContentPart
+	Role         Role
+	Name         string
+	Parts        []ContentPart
+	CacheControl string // 可选 Prompt Cache 断点标记，例如 "ephemeral"
 }
 
 // UserText 构造仅含一段文本的 user 消息。
@@ -86,38 +97,45 @@ const (
 
 // ToolChoice 控制模型如何使用工具。
 type ToolChoice struct {
-	Kind   ToolChoiceKind
-	Func   string // 当 Kind 为 ToolChoiceFunction 时为必填
+	Kind ToolChoiceKind
+	Func string // 当 Kind 为 ToolChoiceFunction 时为必填
 }
 
 type Gen struct {
-	Model         string
-	System        string
-	Messages      []ModelMessage
-	Prompt        string // 与 Messages 互斥补位：非空且 Messages 为空时视为单条 user 文本
-	MaxTokens     *int64
-	Temperature   *float64
-	TopP          *float64
-	StopSequences []string
-	Tools         []ToolDef
-	ToolChoice    ToolChoice
+	Model           string
+	System          string
+	Messages        []ModelMessage
+	Prompt          string // 与 Messages 互斥补位：非空且 Messages 为空时视为单条 user 文本
+	MaxTokens       *int64
+	Temperature     *float64
+	TopP            *float64
+	StopSequences   []string
+	Tools           []ToolDef
+	ToolChoice      ToolChoice
+	CacheSystem     bool   // 为 true 时在支持 Prompt Caching 的 Provider（如 Anthropic）上缓存 System 块
+	CacheTools      bool   // 为 true 时在支持 Prompt Caching 的 Provider 上缓存工具定义尾部断点
+	ThinkingBudget  *int64 // 非空且 >0 时启用扩展思考预算（如 Anthropic extended thinking）
+	ReasoningEffort string // 推理强度（如 OpenAI "low" | "medium" | "high"）
 }
 
 type FinishReason string
 
 const (
-	FinishStop           FinishReason = "stop"
-	FinishLength         FinishReason = "length"
-	FinishToolCalls      FinishReason = "tool_calls"
-	FinishContentFilter  FinishReason = "content_filter"
-	FinishEndTurn        FinishReason = "end_turn"
-	FinishUnknown        FinishReason = "unknown"
+	FinishStop          FinishReason = "stop"
+	FinishLength        FinishReason = "length"
+	FinishToolCalls     FinishReason = "tool_calls"
+	FinishContentFilter FinishReason = "content_filter"
+	FinishEndTurn       FinishReason = "end_turn"
+	FinishUnknown       FinishReason = "unknown"
 )
 
 type Usage struct {
-	PromptTokens     int64
-	CompletionTokens int64
-	TotalTokens      int64
+	PromptTokens             int64
+	CompletionTokens         int64
+	TotalTokens              int64
+	CacheCreationInputTokens int64
+	CacheReadInputTokens     int64
+	ReasoningTokens          int64
 }
 
 type GenOut struct {
@@ -156,6 +174,7 @@ type StreamKind int
 
 const (
 	StreamKindTextDelta StreamKind = iota
+	StreamKindThinkingDelta
 	StreamKindToolCallStart
 	StreamKindToolCallDelta
 	StreamKindToolCallEnd
@@ -174,15 +193,18 @@ type StreamFinish struct {
 type StreamEvent struct {
 	Kind StreamKind
 
-	Text            string // StreamKindTextDelta
-	ToolCallID      string // tool 相关
-	ToolName        string
-	ToolArgsDelta   string // StreamKindToolCallDelta：参数 JSON 片段
-	Finish          *StreamFinish // StreamKindFinish
-	Err             error         // StreamKindError
+	Text          string // StreamKindTextDelta
+	Thinking      string // StreamKindThinkingDelta
+	ToolCallID    string // tool 相关
+	ToolName      string
+	ToolArgsDelta string        // StreamKindToolCallDelta：参数 JSON 片段
+	Finish        *StreamFinish // StreamKindFinish
+	Err           error         // StreamKindError
 }
 
 // StreamReader 拉取流式事件；在收到 StreamKindFinish 之后再次调用应返回 io.EOF。
+// 调用方结束读取或提前中止时应调用 Close 释放底层连接资源。
 type StreamReader interface {
 	Next(ctx context.Context) (StreamEvent, error)
+	Close() error
 }

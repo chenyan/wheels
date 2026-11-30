@@ -9,13 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenyan/wheels/ai"
 )
 
 const (
-	defaultCharsPerToken = 4
+	defaultCharsPerToken        = 4
+	defaultCompactMaxSourceChar = 120000
 )
 
 type Compactor interface {
@@ -44,6 +47,7 @@ type AutoCompactConfig struct {
 	KeepRecentMessages  int
 	CooldownTurns       int
 	SummaryMaxTokens    int64
+	MaxSourceChars      int
 	DumpDir             string
 	DumpFilename        string
 }
@@ -51,8 +55,17 @@ type AutoCompactConfig struct {
 type DefaultCompactor struct {
 	Config CompactConfig
 
+	mu              sync.Mutex
 	turn            int
 	lastCompactTurn int
+}
+
+// Reset 重置轮次与冷却计数（例如 ResetHistory 后调用）。
+func (c *DefaultCompactor) Reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.turn = 0
+	c.lastCompactTurn = 0
 }
 
 func NewDefaultCompactor(cfg CompactConfig) *DefaultCompactor {
@@ -83,15 +96,23 @@ func NewDefaultCompactor(cfg CompactConfig) *DefaultCompactor {
 	if cfg.Auto.SummaryMaxTokens <= 0 {
 		cfg.Auto.SummaryMaxTokens = 1200
 	}
+	if cfg.Auto.MaxSourceChars <= 0 {
+		cfg.Auto.MaxSourceChars = defaultCompactMaxSourceChar
+	}
 	return &DefaultCompactor{Config: cfg}
 }
 
 func (c *DefaultCompactor) BeforeModelCall(ctx context.Context, a *Agent, history *[]ai.ModelMessage) error {
+	c.mu.Lock()
 	c.turn++
+	curTurn := c.turn
+	inCooldown := c.lastCompactTurn > 0 && curTurn-c.lastCompactTurn <= c.Config.Auto.CooldownTurns
+	c.mu.Unlock()
+
 	if !c.Config.Auto.Enabled {
 		return nil
 	}
-	if c.turn-c.lastCompactTurn <= c.Config.Auto.CooldownTurns {
+	if inCooldown {
 		return nil
 	}
 	if len(*history) < c.Config.Auto.MinHistoryMessages {
@@ -105,7 +126,10 @@ func (c *DefaultCompactor) BeforeModelCall(ctx context.Context, a *Agent, histor
 	if keep >= len(*history) {
 		return nil
 	}
-	pivot := len(*history) - keep
+	pivot := safeCompactPivot(*history, len(*history)-keep)
+	if pivot <= 0 || pivot >= len(*history) {
+		return nil
+	}
 	oldSlice := (*history)[:pivot]
 	newSlice := (*history)[pivot:]
 	if len(oldSlice) == 0 {
@@ -113,7 +137,14 @@ func (c *DefaultCompactor) BeforeModelCall(ctx context.Context, a *Agent, histor
 	}
 
 	oldText := renderHistoryText(oldSlice)
-	summary, err := c.summarize(ctx, a, oldText)
+	summaryInput := oldText
+	if maxChars := c.Config.Auto.MaxSourceChars; maxChars > 0 && utf8.RuneCountInString(summaryInput) > maxChars {
+		half := maxChars / 2
+		summaryInput = ai.TruncateRunes(summaryInput, half) +
+			"\n\n... (middle history omitted for compaction budget) ...\n\n" +
+			ai.TruncateTailRunes(summaryInput, maxChars-half)
+	}
+	summary, err := c.summarize(ctx, a, summaryInput)
 	if err != nil {
 		return err
 	}
@@ -133,12 +164,71 @@ func (c *DefaultCompactor) BeforeModelCall(ctx context.Context, a *Agent, histor
 		},
 	}
 
-	merged := make([]ai.ModelMessage, 0, 1+len(newSlice))
+	merged := make([]ai.ModelMessage, 0, 2+len(newSlice))
 	merged = append(merged, summaryMsg)
+	if len(newSlice) > 0 && newSlice[0].Role == ai.RoleUser {
+		merged = append(merged, ai.ModelMessage{
+			Role: ai.RoleAssistant,
+			Parts: []ai.ContentPart{
+				ai.TextPart{Text: "Understood. Continuing from the compacted context above."},
+			},
+		})
+	}
 	merged = append(merged, newSlice...)
 	*history = merged
-	c.lastCompactTurn = c.turn
+	c.mu.Lock()
+	c.lastCompactTurn = curTurn
+	c.mu.Unlock()
 	return nil
+}
+
+func isToolResultMessage(m ai.ModelMessage) bool {
+	if m.Role == ai.RoleTool {
+		return true
+	}
+	for _, p := range m.Parts {
+		if _, ok := p.(ai.ToolResultPart); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasToolCallPart(m ai.ModelMessage) bool {
+	for _, p := range m.Parts {
+		if _, ok := p.(ai.ToolCallPart); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// safeCompactPivot 在 desired 附近寻找不会破坏 tool_call / tool_result 配对的安全切分点。
+// 保证 msgs[pivot] 不是 tool_result，且 msgs[pivot-1] 不是带 tool_call 的 assistant 消息。
+func safeCompactPivot(msgs []ai.ModelMessage, desired int) int {
+	isSafe := func(p int) bool {
+		if p <= 0 || p >= len(msgs) {
+			return false
+		}
+		if isToolResultMessage(msgs[p]) {
+			return false
+		}
+		if hasToolCallPart(msgs[p-1]) {
+			return false
+		}
+		return true
+	}
+	for p := desired; p > 0; p-- {
+		if isSafe(p) {
+			return p
+		}
+	}
+	for p := desired + 1; p < len(msgs); p++ {
+		if isSafe(p) {
+			return p
+		}
+	}
+	return 0
 }
 
 func (c *DefaultCompactor) CompactToolResult(_ *Agent, tr ai.ToolResultPart) ai.ToolResultPart {
@@ -146,21 +236,22 @@ func (c *DefaultCompactor) CompactToolResult(_ *Agent, tr ai.ToolResultPart) ai.
 		return tr
 	}
 	content := tr.Content
-	if len(content) <= c.Config.Micro.ThresholdChars {
+	runeLen := utf8.RuneCountInString(content)
+	if runeLen <= c.Config.Micro.ThresholdChars {
 		return tr
 	}
-	head := content[:min(len(content), c.Config.Micro.KeepHeadChars)]
+	head := ai.TruncateRunes(content, min(runeLen, c.Config.Micro.KeepHeadChars))
 	tail := ""
-	if c.Config.Micro.KeepTailChars > 0 && len(content) > c.Config.Micro.KeepHeadChars {
-		start := max(len(content)-c.Config.Micro.KeepTailChars, c.Config.Micro.KeepHeadChars)
-		tail = content[start:]
+	if c.Config.Micro.KeepTailChars > 0 && runeLen > c.Config.Micro.KeepHeadChars {
+		tailCount := min(c.Config.Micro.KeepTailChars, runeLen-c.Config.Micro.KeepHeadChars)
+		tail = ai.TruncateTailRunes(content, tailCount)
 	}
 	sum := sha256.Sum256([]byte(content))
 	digest := hex.EncodeToString(sum[:8])
 	placeholder := fmt.Sprintf(
 		"[%s applied]\noriginal_chars=%d sha256_8=%s\n--- head ---\n%s\n--- tail ---\n%s",
 		c.Config.Micro.ReplacementLabel,
-		len(content),
+		runeLen,
 		digest,
 		head,
 		tail,
@@ -202,6 +293,10 @@ func (c *DefaultCompactor) summarize(ctx context.Context, a *Agent, source strin
 	out, err := a.provider.Generate(ctx, req)
 	if err != nil {
 		return "", err
+	}
+	if out != nil {
+		a.TotalInputTokens += out.Usage.PromptTokens
+		a.TotalOutputTokens += out.Usage.CompletionTokens
 	}
 	if out == nil || strings.TrimSpace(out.Text) == "" {
 		return "（auto-compact: 空摘要）", nil

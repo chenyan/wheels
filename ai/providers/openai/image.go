@@ -12,7 +12,7 @@ import (
 
 // GenerateImage 调用 Images generations 接口。
 func (c *Client) GenerateImage(ctx context.Context, req *ai.Img) (*ai.ImgOut, error) {
-	if req.Prompt == "" {
+	if req == nil || req.Prompt == "" {
 		return nil, errors.New("openai: empty image prompt")
 	}
 	params := oai.ImageGenerateParams{

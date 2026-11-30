@@ -25,20 +25,30 @@ var (
 )
 
 func ParseDoc[T any](text string, parser func(text string) (*T, string, error)) (*T, string, error) {
-	text = strings.TrimSpace(text)
 	if parser == nil {
 		return nil, "", errors.New("prompts: ParseDoc requires a non-nil parser")
 	}
-	if !strings.HasPrefix(text, "---") {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = strings.TrimSpace(normalized)
+
+	lines := strings.Split(normalized, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
 		return nil, "", errors.New("prompts: document must start with ---")
 	}
-	rest := text[3:]
-	before, after, ok := strings.Cut(rest, "\n---")
-	if !ok {
+	closeIdx := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx < 0 {
 		return nil, "", errors.New("prompts: document must have closing --- after front matter")
 	}
-	metaRaw := strings.TrimSpace(before)
-	body := strings.TrimSpace(after)
+
+	metaRaw := strings.TrimSpace(strings.Join(lines[1:closeIdx], "\n"))
+	body := strings.TrimSpace(strings.Join(lines[closeIdx+1:], "\n"))
 	meta, _, err := parser(metaRaw)
 	if err != nil {
 		return nil, "", err

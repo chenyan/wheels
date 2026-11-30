@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -46,5 +47,38 @@ func TestSQLStore(t *testing.T) {
 	}
 	if _, err := st.Load(context.Background(), s.ID); err != ErrNotFound {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSQLStore_ListOrderingWholeVsFractionalSecond(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st := &SQLStore{DB: db}
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Whole second (earlier) vs fractional second (later).
+	// Under RFC3339Nano, "...00Z" > "...00.5Z" lexicographically because 'Z' > '.'!
+	older := New()
+	older.UpdatedAt = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	newer := New()
+	newer.UpdatedAt = time.Date(2026, 11, 30, 12, 0, 0, 500_000_000, time.UTC)
+
+	if err := st.Save(context.Background(), older); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	items, err := st.List(context.Background(), ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].ID != newer.ID || items[1].ID != older.ID {
+		t.Fatalf("wrong descending order: got [%s, %s], want [%s, %s]", items[0].ID, items[1].ID, newer.ID, older.ID)
 	}
 }

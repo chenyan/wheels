@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"errors"
 
 	"github.com/chenyan/wheels/ai"
 )
@@ -20,5 +21,9 @@ func (c *Client) Generate(ctx context.Context, req *ai.Gen) (*ai.GenOut, error) 
 	if err != nil {
 		return nil, err
 	}
-	return completionToGenOut(chat), nil
+	out := completionToGenOut(chat)
+	if out == nil {
+		return nil, errors.New("openai: completion response contained no choices")
+	}
+	return out, nil
 }

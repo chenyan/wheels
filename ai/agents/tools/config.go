@@ -8,6 +8,7 @@ var (
 	PresetTools = map[string]Tool{
 		"bash":        BashToolDef,
 		"glob":        GlobToolDef,
+		"grep":        GrepToolDef,
 		"read_file":   ReadFileToolDef,
 		"edit_file":   EditFileToolDef,
 		"write_file":  WriteFileToolDef,

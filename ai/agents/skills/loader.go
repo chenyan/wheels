@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -65,36 +66,49 @@ func NewLoader(dir string) *Loader {
 }
 
 func (l *Loader) Load() error {
-	dir := filepath.Join(flow.CwdOrPanic(), l.Dir)
+	dir := l.Dir
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(flow.CwdOrPanic(), dir)
+	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	for _, file := range files {
-		if file.IsDir() {
-			skillMDPath := filepath.Join(l.Dir, file.Name(), "SKILL.md")
-			if _, err := os.Stat(skillMDPath); os.IsNotExist(err) {
+		skillDir := filepath.Join(dir, file.Name())
+		if !file.IsDir() {
+			fi, statErr := os.Stat(skillDir)
+			if statErr != nil || !fi.IsDir() {
 				continue
 			}
-			skillMD, err := os.ReadFile(skillMDPath)
-			if err != nil {
-				log.Printf("failed to read skill MD file: %v", err)
-				continue
-			}
-			skill, err := ParseSkillMD(string(skillMD))
-			if err != nil {
-				log.Printf("failed to parse skill MD file: %v", err)
-				continue
-			}
-			skill.Dir = filepath.Join(l.Dir, file.Name())
-			l.Skills[skill.Name] = skill
 		}
+		skillMDPath := filepath.Join(skillDir, "SKILL.md")
+		if _, err := os.Stat(skillMDPath); os.IsNotExist(err) {
+			continue
+		}
+		skillMD, err := os.ReadFile(skillMDPath)
+		if err != nil {
+			log.Printf("failed to read skill MD file: %v", err)
+			continue
+		}
+		skill, err := ParseSkillMD(string(skillMD))
+		if err != nil {
+			log.Printf("failed to parse skill MD file: %v", err)
+			continue
+		}
+		if strings.TrimSpace(skill.Name) == "" {
+			continue
+		}
+		skill.Dir = skillDir
+		l.Skills[skill.Name] = skill
 	}
 	return nil
 }
 
 func (l *Loader) List() []string {
-	return slices.Collect(maps.Keys(l.Skills))
+	keys := slices.Collect(maps.Keys(l.Skills))
+	slices.Sort(keys)
+	return keys
 }
 
 func (l *Loader) GetDescriptions() string {
@@ -102,7 +116,9 @@ func (l *Loader) GetDescriptions() string {
 		return "(no skills loaded)"
 	}
 
-	return strings.Join(seqs.Map(slices.Collect(maps.Values(l.Skills)), func(skill *Skill) string {
+	names := l.List()
+	return strings.Join(seqs.Map(names, func(name string) string {
+		skill := l.Skills[name]
 		return fmt.Sprintf("- %s: %s", skill.Name, skill.Description)
 	}), "\n")
 }
@@ -123,12 +139,18 @@ func LoadExternalSkills() ([]*Loader, error) {
 	loaders := []*Loader{}
 	for _, dirs := range ExternalSkillsDirs {
 		dirPath := filepath.Join(home, filepath.Join(dirs...))
-		if _, err := os.Stat(dirPath); os.IsNotExist(err) {
-			continue
+		if _, err := os.Stat(dirPath); err != nil {
+			if os.IsNotExist(err) || errors.Is(err, os.ErrPermission) {
+				continue
+			}
+			return nil, err
 		}
 		loader := NewLoader(dirPath)
 		err = loader.Load()
 		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				continue
+			}
 			return nil, err
 		}
 		loaders = append(loaders, loader)

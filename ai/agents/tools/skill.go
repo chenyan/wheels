@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -33,13 +34,18 @@ func GenerateSkillToolDef(skillLoader *skills.Loader) Tool {
 		Description: prompts.LoadString(
 			SkillToolDescription, map[string]any{"skill_descriptions": skillLoader.GetDescriptions()}),
 		InputSchema: GenerateSchema[InjectSkillInput](),
-		Function: func(input json.RawMessage, onData func(data string)) (string, error) {
-			return InjectSkill(skillLoader, input, onData)
+		Function: func(ctx context.Context, input json.RawMessage, onData func(data string)) (string, error) {
+			return InjectSkill(ctx, skillLoader, input, onData)
 		},
 	}
 }
 
-func InjectSkill(loader *skills.Loader, input json.RawMessage, onData func(data string)) (string, error) {
+func InjectSkill(ctx context.Context, loader *skills.Loader, input json.RawMessage, onData func(data string)) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	var skillInput InjectSkillInput
 	err := json.Unmarshal(input, &skillInput)
 	if err != nil {
@@ -48,10 +54,11 @@ func InjectSkill(loader *skills.Loader, input json.RawMessage, onData func(data 
 
 	content := loader.GetSkillContent(skillInput.Skill)
 	if content == "" {
-		return fmt.Sprintf(
-			"Error: Unknown skill: %s, Available skills: %s",
-			skillInput.Skill, strings.Join(loader.List(), ", ")), nil
+		return "", fmt.Errorf(
+			"unknown skill: %s (available skills: %s)",
+			skillInput.Skill, strings.Join(loader.List(), ", "))
 	}
+	emitData(onData, fmt.Sprintf("Skill(%s)", skillInput.Skill))
 	return fmt.Sprintf(`<skill-loaded name="%s">
 %s
 </skill-loaded>

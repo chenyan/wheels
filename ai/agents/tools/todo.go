@@ -1,9 +1,11 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	lipgloss "charm.land/lipgloss/v2"
 	"github.com/chenyan/wheels/funcs/seqs"
@@ -40,6 +42,7 @@ type TodoItem struct {
 }
 
 type TodoList struct {
+	mu    sync.RWMutex
 	Items []TodoItem `json:"items"`
 }
 
@@ -50,8 +53,14 @@ func NewTodoList() *TodoList {
 }
 
 func (tl *TodoList) Update(items []TodoItem) (string, error) {
+	return tl.UpdateWithLimit(items, MaxTodoItems)
+}
+
+func (tl *TodoList) UpdateWithLimit(items []TodoItem, maxItems int) (string, error) {
+	if maxItems <= 0 {
+		maxItems = 20
+	}
 	validated := make([]TodoItem, 0, len(items))
-	inProgressCount := 0
 
 	for i, item := range items {
 		if strings.TrimSpace(item.Content) == "" {
@@ -66,42 +75,32 @@ func (tl *TodoList) Update(items []TodoItem) (string, error) {
 			return "", fmt.Errorf("item %d has no active form", i)
 		}
 
-		if item.Status == InProgress {
-			inProgressCount++
-		}
-
 		validated = append(validated, item)
-
 	}
-	if len(validated) >= MaxTodoItems {
-		return "", fmt.Errorf("too many items: %d", len(validated))
+	if len(validated) > maxItems {
+		return "", fmt.Errorf("too many items: %d (max %d)", len(validated), maxItems)
 	}
 
-	// if inProgressCount >= MaxInProgress {
-	// 	return "", fmt.Errorf("too many in progress items: %d", inProgressCount)
-	// }
+	tl.mu.Lock()
 	tl.Items = validated
-	return tl.RenderTUI(), nil
+	tl.mu.Unlock()
+	// Return clean plain text to the model (no ANSI escape sequences in conversation history).
+	return tl.Render(), nil
 }
 
 func (tl *TodoList) Render() string {
-	// Render the todo list as human-readable text.
-	// 	Format:
-	// 	[x] Completed task
-	// 	[>] In progress task <- Doing something...
-	// 	[ ] Pending task
-	// 	(2/3 completed)
-	// This rendered text is what the model sees as the tool result.
-	// It can then update the list based on its current state.
+	tl.mu.RLock()
+	items := append([]TodoItem(nil), tl.Items...)
+	tl.mu.RUnlock()
 
-	if len(tl.Items) == 0 {
+	if len(items) == 0 {
 		return "(empty)"
 	}
 
 	var sb strings.Builder
 	completed := 0
 
-	for _, item := range tl.Items {
+	for _, item := range items {
 		switch item.Status {
 		case CompletedTodo:
 			sb.WriteString("[x] ")
@@ -121,7 +120,7 @@ func (tl *TodoList) Render() string {
 		sb.WriteString("\n")
 	}
 
-	fmt.Fprintf(&sb, "(%d/%d completed)", completed, len(tl.Items))
+	fmt.Fprintf(&sb, "(%d/%d completed)", completed, len(items))
 	return sb.String()
 }
 
@@ -146,7 +145,11 @@ func joinTodoPanel(lines []string) string {
 }
 
 func (tl *TodoList) RenderTUI() string {
-	if len(tl.Items) == 0 {
+	tl.mu.RLock()
+	items := append([]TodoItem(nil), tl.Items...)
+	tl.mu.RUnlock()
+
+	if len(items) == 0 {
 		emptyStyle := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#71717a")).
 			Faint(true)
@@ -171,12 +174,12 @@ func (tl *TodoList) RenderTUI() string {
 	pendingStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#52525b"))
 
-	lines := make([]string, 0, len(tl.Items)+2)
+	lines := make([]string, 0, len(items)+2)
 	lines = append(lines, titleStyle.Render("Todo"))
 
 	completed := 0
 
-	for _, item := range tl.Items {
+	for _, item := range items {
 		switch item.Status {
 		case CompletedTodo:
 			line := fmt.Sprintf("✔ %s", item.Content)
@@ -195,7 +198,7 @@ func (tl *TodoList) RenderTUI() string {
 		}
 	}
 
-	summary := fmt.Sprintf("%d/%d 完成", completed, len(tl.Items))
+	summary := fmt.Sprintf("%d/%d 完成", completed, len(items))
 	summaryStyle := lipgloss.NewStyle().
 		Faint(true).
 		Foreground(lipgloss.Color("#71717a"))
@@ -204,14 +207,27 @@ func (tl *TodoList) RenderTUI() string {
 	return joinTodoPanel(lines)
 }
 
-func TodoUpdate(input json.RawMessage, onData func(data string)) (string, error) {
+func TodoUpdate(ctx context.Context, input json.RawMessage, onData func(data string)) (string, error) {
+	return defaultToolbox().TodoUpdate(ctx, input, onData)
+}
+
+func (tb *Toolbox) TodoUpdate(ctx context.Context, input json.RawMessage, onData func(data string)) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	var todoUpdateInput TodoUpdateInput
 	err := json.Unmarshal(input, &todoUpdateInput)
 	if err != nil {
 		return "", err
 	}
-	onData(fmt.Sprintf("Todo(%d items)", len(todoUpdateInput.Items)))
-	r, err := Todos.Update(todoUpdateInput.Items)
+	emitData(onData, fmt.Sprintf("Todo(%d items)", len(todoUpdateInput.Items)))
+	tl := tb.cfg.Todos
+	if tl == nil {
+		tl = NewTodoList()
+	}
+	r, err := tl.UpdateWithLimit(todoUpdateInput.Items, tb.cfg.MaxTodoItems)
 	if err != nil {
 		return "", err
 	}

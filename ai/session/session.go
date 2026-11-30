@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/chenyan/wheels/ai"
@@ -27,19 +28,38 @@ type Session struct {
 	messages []ai.ModelMessage
 }
 
-// Messages 返回消息副本。
-func (s *Session) Messages() []ai.ModelMessage {
-	if len(s.messages) == 0 {
+func cloneMessages(msgs []ai.ModelMessage) []ai.ModelMessage {
+	if len(msgs) == 0 {
 		return nil
 	}
-	out := make([]ai.ModelMessage, len(s.messages))
-	copy(out, s.messages)
+	out := make([]ai.ModelMessage, len(msgs))
+	for i, m := range msgs {
+		cp := m
+		if len(m.Parts) > 0 {
+			parts := make([]ai.ContentPart, len(m.Parts))
+			for j, p := range m.Parts {
+				if tc, ok := p.(ai.ToolCallPart); ok && len(tc.Arguments) > 0 {
+					tc.Arguments = append(json.RawMessage(nil), tc.Arguments...)
+					parts[j] = tc
+				} else {
+					parts[j] = p
+				}
+			}
+			cp.Parts = parts
+		}
+		out[i] = cp
+	}
 	return out
+}
+
+// Messages 返回消息深拷贝。
+func (s *Session) Messages() []ai.ModelMessage {
+	return cloneMessages(s.messages)
 }
 
 // SetMessages 替换整条消息列表并刷新 UpdatedAt。
 func (s *Session) SetMessages(msgs []ai.ModelMessage) {
-	s.messages = append([]ai.ModelMessage(nil), msgs...)
+	s.messages = cloneMessages(msgs)
 	s.Touch()
 }
 
@@ -82,7 +102,7 @@ func (s *Session) Fork() *Session {
 		Workdir:   s.Workdir,
 		CreatedAt: now,
 		UpdatedAt: now,
-		messages:  append([]ai.ModelMessage(nil), s.messages...),
+		messages:  cloneMessages(s.messages),
 	}
 	return cp
 }
@@ -96,12 +116,25 @@ func (s *Session) Clear() {
 	s.UpdatedAt = now
 }
 
-// Validate 检查不变量（保存前调用）。
-func (s *Session) Validate() error {
-	if s.ID == "" {
+var validSessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// ValidateID 检查会话 ID 是否合法（禁止路径穿越、Glob 元字符与空值）。
+func ValidateID(id string) error {
+	if id == "" {
 		return fmt.Errorf("%w: empty id", ErrInvalidSession)
 	}
+	if !validSessionIDPattern.MatchString(id) {
+		return fmt.Errorf("%w: invalid id %q", ErrInvalidSession, id)
+	}
 	return nil
+}
+
+// Validate 检查不变量（保存前调用）。
+func (s *Session) Validate() error {
+	if s == nil {
+		return fmt.Errorf("%w: nil session", ErrInvalidSession)
+	}
+	return ValidateID(s.ID)
 }
 
 func newID() string {

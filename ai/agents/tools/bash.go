@@ -36,6 +36,14 @@ var (
 	// overflow files or token budgeting should wrap Bash() or post-process the string.
 	MaxOutputBytes   = 512 * 1024 // 512KB; tail -f / long output truncated
 	GracefulKillWait = 2 * time.Second
+
+	// AllowedStdinEnvVars restricts which environment variables may be referenced via
+	// BashInput.Stdin "@env:VAR". Empty by default to prevent secret exfiltration.
+	AllowedStdinEnvVars = map[string]bool{}
+
+	// StripSensitiveEnv strips common secret environment variables (API keys, tokens,
+	// passwords) from bash child processes when true (default).
+	StripSensitiveEnv = true
 )
 
 var BashToolDef = Tool{
@@ -74,9 +82,10 @@ Optional: timeout_ms for long commands; use_sandbox only when the host enables s
 	}
 }
 
-// resolveStdin returns the actual stdin string and nil error, or ("", error) if @env:VAR is used but VAR is unset.
+// resolveStdin returns the actual stdin string and nil error, or ("", error) if @env:VAR is
+// not allowlisted in allowedEnv or VAR is unset.
 // If s is "@env:VAR", the value comes from os.Getenv("VAR") with a trailing newline (for password prompts).
-func resolveStdin(s string) (string, error) {
+func resolveStdin(s string, allowedEnv map[string]bool) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", nil
@@ -89,6 +98,9 @@ func resolveStdin(s string) (string, error) {
 	if varName == "" {
 		return "", nil
 	}
+	if !allowedEnv[varName] {
+		return "", fmt.Errorf("environment variable %s is not allowed for stdin @env:%s (add to AllowedStdinEnvVars to permit)", varName, varName)
+	}
 	v := os.Getenv(varName)
 	if v == "" {
 		return "", fmt.Errorf("environment variable %s is not set (required for stdin @env:%s)", varName, varName)
@@ -96,9 +108,58 @@ func resolveStdin(s string) (string, error) {
 	return v + "\n", nil
 }
 
+func isSensitiveEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	switch upper {
+	case "OPENAI_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"DEEPSEEK_API_KEY",
+		"OPENROUTER_API_KEY",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN",
+		"GITHUB_TOKEN",
+		"GH_TOKEN",
+		"GITLAB_TOKEN",
+		"NPM_TOKEN",
+		"PYPI_TOKEN",
+		"SUDO_PASSWORD":
+		return true
+	}
+	for _, suffix := range []string{"_API_KEY", "_SECRET_KEY", "_SECRET_ACCESS_KEY", "_PRIVATE_KEY", "_PASSWORD", "_SECRET"} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterSensitiveEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && isSensitiveEnvKey(k) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // effectiveBashTimeout returns the duration for this invocation, clamped to [MinBashTimeout, MaxBashTimeout].
 func effectiveBashTimeout(input *BashInput) time.Duration {
-	d := Timeout
+	return effectiveBashTimeoutWithDefault(Timeout, input)
+}
+
+func effectiveBashTimeoutWithDefault(defaultTimeout time.Duration, input *BashInput) time.Duration {
+	d := defaultTimeout
+	if d <= 0 {
+		d = DefaultBashTimeout
+	}
 	if input != nil && input.TimeoutMS != nil && *input.TimeoutMS > 0 {
 		d = time.Duration(*input.TimeoutMS) * time.Millisecond
 	}
@@ -111,33 +172,53 @@ func effectiveBashTimeout(input *BashInput) time.Duration {
 	return d
 }
 
-func newBashCommand(ctx context.Context, script string, workDir string, input *BashInput) (*exec.Cmd, error) {
-	use := DefaultBashSandbox != nil && input != nil && input.UseSandbox
+func newBashCommand(ctx context.Context, sandbox BashSandbox, script string, workDir string, input *BashInput) (*exec.Cmd, error) {
+	use := sandbox != nil && input != nil && input.UseSandbox
 	if use {
-		return DefaultBashSandbox.NewCommand(ctx, script, workDir)
+		return sandbox.NewCommand(ctx, script, workDir)
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", script)
 	cmd.Dir = workDir
 	return cmd, nil
 }
 
-func Bash(msg json.RawMessage, onData func(data string)) (string, error) {
+func Bash(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	return defaultToolbox().Bash(ctx, msg, onData)
+}
+
+func (tb *Toolbox) Bash(ctx context.Context, msg json.RawMessage, onData func(data string)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	input, err := ParseInput[BashInput](msg)
 	if err != nil {
 		return "", err
 	}
-	workDir := filepath.Clean(Workdir)
-	dur := effectiveBashTimeout(input)
-	ctx, cancel := context.WithTimeout(context.Background(), dur)
+	workDir := filepath.Clean(tb.cfg.Workdir)
+	dur := effectiveBashTimeoutWithDefault(tb.cfg.BashTimeout, input)
+	runCtx, cancel := context.WithTimeout(ctx, dur)
 	defer cancel()
 
-	onData(fmt.Sprintf("Bash(%s)", input.Command))
-	cmd, err := newBashCommand(ctx, input.Command, workDir, input)
+	var dataMu sync.Mutex
+	safeOnData := func(data string) {
+		if onData == nil {
+			return
+		}
+		dataMu.Lock()
+		defer dataMu.Unlock()
+		onData(data)
+	}
+
+	safeOnData(fmt.Sprintf("Bash(%s)", input.Command))
+	cmd, err := newBashCommand(runCtx, tb.cfg.Sandbox, input.Command, workDir, input)
 	if err != nil {
 		return "", err
 	}
+	if tb.stripSensitiveEnv() && cmd.Env == nil {
+		cmd.Env = filterSensitiveEnv(os.Environ())
+	}
 	setProcessGroup(cmd)
-	resolvedStdin, errStdin := resolveStdin(input.Stdin)
+	resolvedStdin, errStdin := resolveStdin(input.Stdin, tb.cfg.AllowedStdinEnvVars)
 	if errStdin != nil {
 		return "", errStdin
 	}
@@ -158,13 +239,11 @@ func Bash(msg json.RawMessage, onData func(data string)) (string, error) {
 		return "", err
 	}
 
-	lw := newLimitWriter(MaxOutputBytes)
-	var dataMu sync.Mutex
-	safeOnData := func(data string) {
-		dataMu.Lock()
-		defer dataMu.Unlock()
-		onData(data)
+	maxOut := tb.cfg.MaxOutputBytes
+	if maxOut <= 0 {
+		maxOut = MaxOutputBytes
 	}
+	lw := newLimitWriter(maxOut)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -176,32 +255,39 @@ func Bash(msg json.RawMessage, onData func(data string)) (string, error) {
 		wg.Done()
 	}()
 
-	waitDone := make(chan struct{})
+	waitErr := make(chan error, 1)
 	go func() {
 		wg.Wait()
-		close(waitDone)
+		waitErr <- cmd.Wait()
 	}()
 
+	graceWait := tb.cfg.GracefulKillWait
+	if graceWait <= 0 {
+		graceWait = GracefulKillWait
+	}
 	select {
-	case <-ctx.Done():
-		killProcessGroup(cmd)
-		<-waitDone
-		_ = cmd.Wait()
+	case <-runCtx.Done():
+		killProcessGroup(cmd, graceWait)
+		<-waitErr
 		output := lw.String()
 		if output == "" {
 			output = "(command timed out or killed)\n"
 		}
-		return output, ctx.Err()
-	case <-waitDone:
-		break
+		return output, runCtx.Err()
+	case err := <-waitErr:
+		if err != nil {
+			output := lw.String()
+			if lw.Truncated() {
+				safeOnData("... (output truncated)")
+				output += "\n... (output truncated)\n"
+			}
+			return output, err
+		}
 	}
 
-	if err := cmd.Wait(); err != nil {
-		return lw.String(), err
-	}
 	output := lw.String()
 	if lw.Truncated() {
-		onData("... (output truncated)")
+		safeOnData("... (output truncated)")
 		output += "\n... (output truncated)\n"
 	}
 	return output, nil
@@ -213,12 +299,9 @@ func streamPipe(r io.Reader, w *limitWriter, onData func(data string)) {
 		nRead, err := r.Read(buf)
 		if nRead > 0 {
 			chunk := buf[:nRead]
-			nWritten, writeErr := w.Write(chunk)
-			if nWritten > 0 {
-				onData(string(chunk[:nWritten]))
-			}
-			if writeErr != nil {
-				return
+			kept := w.WriteChunk(chunk)
+			if kept > 0 && onData != nil {
+				onData(string(chunk[:kept]))
 			}
 		}
 		if err != nil {
@@ -227,7 +310,8 @@ func streamPipe(r io.Reader, w *limitWriter, onData func(data string)) {
 	}
 }
 
-// limitWriter caps total bytes written and implements io.Writer.
+// limitWriter caps total bytes buffered in memory while continuing to drain
+// writes (returning len(p), nil) so child processes never block on a full pipe.
 type limitWriter struct {
 	mu        sync.Mutex
 	buf       strings.Builder
@@ -236,30 +320,35 @@ type limitWriter struct {
 	truncated bool
 }
 
-var errMaxOutput = fmt.Errorf("max output reached")
-
 func newLimitWriter(max int) *limitWriter {
 	return &limitWriter{limit: max}
 }
 
-func (w *limitWriter) Write(p []byte) (int, error) {
+// WriteChunk stores up to the remaining capacity of p and returns the number of
+// bytes actually stored (0 once truncated).
+func (w *limitWriter) WriteChunk(p []byte) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.n >= w.limit {
-		w.truncated = true
-		return 0, errMaxOutput
+		if len(p) > 0 {
+			w.truncated = true
+		}
+		return 0
 	}
 	remain := w.limit - w.n
+	kept := p
 	if len(p) > remain {
-		p = p[:remain]
+		kept = p[:remain]
 		w.truncated = true
 	}
-	n, _ := w.buf.Write(p)
+	n, _ := w.buf.Write(kept)
 	w.n += n
-	if w.n >= w.limit {
-		return n, errMaxOutput
-	}
-	return n, nil
+	return n
+}
+
+func (w *limitWriter) Write(p []byte) (int, error) {
+	w.WriteChunk(p)
+	return len(p), nil
 }
 
 func (w *limitWriter) String() string {
@@ -285,7 +374,7 @@ func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func killProcessGroup(cmd *exec.Cmd) {
+func killProcessGroup(cmd *exec.Cmd, graceWait time.Duration) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
@@ -301,7 +390,9 @@ func killProcessGroup(cmd *exec.Cmd) {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGINT)
-	time.Sleep(GracefulKillWait)
+	if graceWait > 0 {
+		time.Sleep(graceWait)
+	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 }
 
@@ -310,14 +401,6 @@ func IsCommandExists(cmd string) bool {
 	if cmd == "" {
 		return false
 	}
-	// Use `type -P` (POSIX-ish) to locate the executable in PATH.
-	// Exit code 0 means found; non-zero means not found.
-	c := exec.Command("bash", "-lc", "type -P "+shellQuote(cmd)+" >/dev/null 2>&1")
-	return c.Run() == nil
-}
-
-func shellQuote(s string) string {
-	// Minimal safe single-quote escaping for bash.
-	// ' -> '\'' pattern
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	_, err := exec.LookPath(cmd)
+	return err == nil
 }

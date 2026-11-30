@@ -38,8 +38,33 @@ func (s *SQLStore) Migrate(ctx context.Context) error {
 	return err
 }
 
+// sqlTimeLayout 使用固定宽度 9 位纳秒 UTC 格式，确保 SQL 文本排序（ORDER BY updated_at DESC）严格单调正确。
+// （标准 time.RFC3339Nano 会省略尾随 0，导致整秒 'Z' 在 ASCII 字典序上大于小数点 '.'。）
+const sqlTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func formatSQLTime(t time.Time) string {
+	return t.UTC().Format(sqlTimeLayout)
+}
+
+func parseSQLTime(s string) (time.Time, error) {
+	if t, err := time.Parse(sqlTimeLayout, s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
 // Load 按 id 读取一行。
 func (s *SQLStore) Load(ctx context.Context, id string) (*Session, error) {
+	if err := ValidateID(id); err != nil {
+		return nil, err
+	}
 	row := s.DB.QueryRowContext(ctx, `
 SELECT uid, schema_version, title, agent_name, workdir, created_at, updated_at, messages_json
 FROM session_sessions WHERE id = ?`, id)
@@ -64,19 +89,13 @@ FROM session_sessions WHERE id = ?`, id)
 	if err != nil {
 		return nil, err
 	}
-	tCreated, err := time.Parse(time.RFC3339Nano, createdAt)
+	tCreated, err := parseSQLTime(createdAt)
 	if err != nil {
-		tCreated, err = time.Parse(time.RFC3339, createdAt)
-		if err != nil {
-			return nil, fmt.Errorf("%w: created_at: %w", ErrCorruptData, err)
-		}
+		return nil, fmt.Errorf("%w: created_at: %w", ErrCorruptData, err)
 	}
-	tUpdated, err := time.Parse(time.RFC3339Nano, updatedAt)
+	tUpdated, err := parseSQLTime(updatedAt)
 	if err != nil {
-		tUpdated, err = time.Parse(time.RFC3339, updatedAt)
-		if err != nil {
-			return nil, fmt.Errorf("%w: updated_at: %w", ErrCorruptData, err)
-		}
+		return nil, fmt.Errorf("%w: updated_at: %w", ErrCorruptData, err)
 	}
 	sess := &Session{
 		ID:        id,
@@ -128,8 +147,8 @@ ON CONFLICT(id) DO UPDATE SET
 		title,
 		agentName,
 		workdir,
-		sess.CreatedAt.UTC().Format(time.RFC3339Nano),
-		sess.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		formatSQLTime(sess.CreatedAt),
+		formatSQLTime(sess.UpdatedAt),
 		string(msgBytes),
 	)
 	if err != nil {
@@ -140,6 +159,9 @@ ON CONFLICT(id) DO UPDATE SET
 
 // Delete 按 id 删除。
 func (s *SQLStore) Delete(ctx context.Context, id string) error {
+	if err := ValidateID(id); err != nil {
+		return err
+	}
 	res, err := s.DB.ExecContext(ctx, `DELETE FROM session_sessions WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -181,14 +203,8 @@ func (s *SQLStore) List(ctx context.Context, opt ListOptions) ([]Meta, error) {
 		if err := rows.Scan(&id, &uid, &title, &agentName, &workdir, &createdAt, &updatedAt); err != nil {
 			return nil, err
 		}
-		tCreated, err := time.Parse(time.RFC3339Nano, createdAt)
-		if err != nil {
-			tCreated, _ = time.Parse(time.RFC3339, createdAt)
-		}
-		tUpdated, err := time.Parse(time.RFC3339Nano, updatedAt)
-		if err != nil {
-			tUpdated, _ = time.Parse(time.RFC3339, updatedAt)
-		}
+		tCreated, _ := parseSQLTime(createdAt)
+		tUpdated, _ := parseSQLTime(updatedAt)
 		out = append(out, Meta{
 			ID:        id,
 			UID:       uid.String,
