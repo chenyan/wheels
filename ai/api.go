@@ -129,6 +129,11 @@ const (
 	FinishUnknown       FinishReason = "unknown"
 )
 
+// Usage 记录单次模型调用的归一化 Token 用量（跨 Provider 统一口径）：
+//   - PromptTokens 为总输入 Token，已包含 CacheCreationInputTokens 与 CacheReadInputTokens；
+//     未命中缓存的普通输入 Token 为 UncachedInputTokens() = max(PromptTokens - CacheCreationInputTokens - CacheReadInputTokens, 0)。
+//   - CompletionTokens 为总输出 Token，已包含 ReasoningTokens。
+//   - TotalTokens 为总 Token（通常等于 PromptTokens + CompletionTokens）。
 type Usage struct {
 	PromptTokens             int64
 	CompletionTokens         int64
@@ -136,6 +141,37 @@ type Usage struct {
 	CacheCreationInputTokens int64
 	CacheReadInputTokens     int64
 	ReasoningTokens          int64
+}
+
+// Normalized 返回补齐 TotalTokens 后的副本（当 TotalTokens==0 时自动补为 PromptTokens+CompletionTokens）。
+func (u Usage) Normalized() Usage {
+	if u.TotalTokens == 0 && (u.PromptTokens != 0 || u.CompletionTokens != 0) {
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	}
+	return u
+}
+
+// UncachedInputTokens 返回扣除缓存写入与缓存读取后的常规计费输入 Token 数（下限 0）。
+func (u Usage) UncachedInputTokens() int64 {
+	v := u.PromptTokens - u.CacheCreationInputTokens - u.CacheReadInputTokens
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// Add 将另一份 Usage 累加到当前 Usage 并返回新值。
+func (u Usage) Add(other Usage) Usage {
+	a := u.Normalized()
+	b := other.Normalized()
+	return Usage{
+		PromptTokens:             a.PromptTokens + b.PromptTokens,
+		CompletionTokens:         a.CompletionTokens + b.CompletionTokens,
+		TotalTokens:              a.TotalTokens + b.TotalTokens,
+		CacheCreationInputTokens: a.CacheCreationInputTokens + b.CacheCreationInputTokens,
+		CacheReadInputTokens:     a.CacheReadInputTokens + b.CacheReadInputTokens,
+		ReasoningTokens:          a.ReasoningTokens + b.ReasoningTokens,
+	}
 }
 
 type GenOut struct {

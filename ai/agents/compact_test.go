@@ -200,3 +200,82 @@ func TestSyncMemory_CombinedSetsMemoryWorkdirAndYAMLSpecialChars(t *testing.T) {
 		t.Fatalf("failed to parse marshaled YAML frontmatter: headers=%+v raw=%s", headers, string(raw))
 	}
 }
+
+func TestDefaultCompactor_TracksAllUsageFieldsRefreshesContextAndTriggersWhenRemainZero(t *testing.T) {
+	prov := &scriptedProvider{
+		turns: []*ai.GenOut{
+			{
+				Text: "summary",
+				Usage: ai.Usage{
+					PromptTokens:             500,
+					CompletionTokens:         100,
+					CacheCreationInputTokens: 80,
+					CacheReadInputTokens:     300,
+					ReasoningTokens:          40,
+				},
+			},
+		},
+	}
+	ag := New(prov, "tester", "gpt-4o", 1024, "system prompt", nil)
+	// Simulate overflowed context where ContextRemaining is clamped to 0.
+	ag.applyUsage(ai.Usage{PromptTokens: ag.ModelContextSize + 1000, CompletionTokens: 10})
+	if ag.ContextRemaining != 0 {
+		t.Fatalf("expected ContextRemaining=0, got %d", ag.ContextRemaining)
+	}
+
+	c := NewDefaultCompactor(CompactConfig{
+		Auto: AutoCompactConfig{
+			Enabled:             true,
+			TriggerUsageRatio:   2.0, // disable ratio trigger to verify TriggerRemainTokens works when ContextRemaining==0
+			TriggerRemainTokens: 4000,
+			MinHistoryMessages:  4,
+			KeepRecentMessages:  2,
+			CooldownTurns:       1,
+		},
+	})
+
+	history := []ai.ModelMessage{
+		ai.UserText("u1"),
+		{Role: ai.RoleAssistant, Parts: []ai.ContentPart{ai.TextPart{Text: "a1"}}},
+		ai.UserText("u2"),
+		{Role: ai.RoleAssistant, Parts: []ai.ContentPart{ai.TextPart{Text: "a2"}}},
+	}
+	if !c.shouldAutoCompact(ag, &history) {
+		t.Fatal("expected TriggerRemainTokens to trigger even when ContextRemaining is clamped to 0")
+	}
+	if err := c.BeforeModelCall(context.Background(), ag, &history); err != nil {
+		t.Fatalf("BeforeModelCall failed: %v", err)
+	}
+	snap := ag.UsageSnapshot()
+	if snap.TotalCacheCreationTokens != 80 || snap.TotalCacheReadTokens != 300 || snap.TotalReasoningTokens != 40 {
+		t.Fatalf("expected compaction cache/reasoning tokens tracked, got %+v", snap)
+	}
+	if snap.ContextUsageRatio >= 0.5 {
+		t.Fatalf("expected ContextUsageRatio refreshed downward after compact, got %f", snap.ContextUsageRatio)
+	}
+
+	// Verify estimateRequestTokens includes system, tools, thinking, images, and CJK weighting.
+	agWithTools := New(prov, "t", "gpt-4o", 1024, strings.Repeat("a", 400), []tools.Tool{
+		{Name: "read_file", Description: strings.Repeat("d", 400), InputSchema: json.RawMessage(`{"type":"object"}`)},
+	})
+	cjkMsg := []ai.ModelMessage{
+		{
+			Role: ai.RoleUser,
+			Parts: []ai.ContentPart{
+				ai.TextPart{Text: strings.Repeat("中", 100)},
+				ai.ImagePart{URL: "https://example.com/img.png"},
+			},
+		},
+		{
+			Role: ai.RoleAssistant,
+			Parts: []ai.ContentPart{
+				ai.ThinkingPart{Thinking: strings.Repeat("x", 400)},
+			},
+		},
+	}
+	est := estimateRequestTokens(agWithTools, cjkMsg)
+	// Expected roughly: 100 (sys) + 100 (tool desc) + 150 (100 CJK) + 1000 (image) + 100 (thinking) > 1400
+	if est < 1400 {
+		t.Fatalf("expected estimateRequestTokens >= 1400, got %d", est)
+	}
+}

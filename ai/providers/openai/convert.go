@@ -241,7 +241,7 @@ func completionToGenOut(chat *oai.ChatCompletion) *ai.GenOut {
 			TotalTokens:          chat.Usage.TotalTokens,
 			CacheReadInputTokens: chat.Usage.PromptTokensDetails.CachedTokens,
 			ReasoningTokens:      chat.Usage.CompletionTokensDetails.ReasoningTokens,
-		},
+		}.Normalized(),
 		Raw: chat,
 	}
 }

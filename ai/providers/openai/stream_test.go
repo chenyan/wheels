@@ -160,3 +160,102 @@ func TestOpenAI_ReasoningEffortAndSkipsAnthropicThinkingPart(t *testing.T) {
 		t.Fatalf("expected reasoning_effort=high, got %q", params.ReasoningEffort)
 	}
 }
+
+func TestStream_DoesNotTerminateEarlyOnPreFinishEmptyChoicesWithUsage(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[],"usage":{"prompt_tokens":80,"completion_tokens":0,"total_tokens":80}}`,
+		``,
+		`data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hello "},"finish_reason":null}]}`,
+		``,
+		`data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"world"},"finish_reason":"stop"}]}`,
+		``,
+		`data: {"id":"chatcmpl-2","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[],"usage":{"prompt_tokens":80,"completion_tokens":12,"total_tokens":92,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":5}}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	httpCli := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		}),
+	}
+	sdk := oai.NewClient(oaiopt.WithAPIKey("test-key"), oaiopt.WithHTTPClient(httpCli))
+	cli := New(&sdk)
+
+	reader, err := cli.Stream(context.Background(), &ai.Gen{
+		Model:    "gpt-4o",
+		Messages: []ai.ModelMessage{ai.UserText("say hi")},
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	defer reader.Close()
+
+	var text strings.Builder
+	var finish *ai.StreamFinish
+	for {
+		ev, err := reader.Next(context.Background())
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next failed: %v", err)
+		}
+		if ev.Kind == ai.StreamKindTextDelta {
+			text.WriteString(ev.Text)
+		}
+		if ev.Kind == ai.StreamKindFinish {
+			finish = ev.Finish
+		}
+	}
+	if text.String() != "hello world" {
+		t.Fatalf("expected full text 'hello world', got %q", text.String())
+	}
+	if finish == nil || finish.Reason != ai.FinishStop {
+		t.Fatalf("unexpected finish: %+v", finish)
+	}
+	u := finish.Usage
+	if u.PromptTokens != 80 || u.CompletionTokens != 12 || u.TotalTokens != 92 || u.CacheReadInputTokens != 40 || u.ReasoningTokens != 5 {
+		t.Fatalf("unexpected final usage: %+v", u)
+	}
+	if u.UncachedInputTokens() != 40 {
+		t.Fatalf("expected uncached input 40, got %d", u.UncachedInputTokens())
+	}
+}
+
+func TestGenerateImage_CapturesUsageAndCompletionNormalizesTotalTokens(t *testing.T) {
+	httpCli := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(
+					`{"created":1,"data":[{"url":"https://example.com/a.png"}],"usage":{"input_tokens":15,"output_tokens":45,"total_tokens":0}}`,
+				)),
+			}, nil
+		}),
+	}
+	sdk := oai.NewClient(oaiopt.WithAPIKey("test-key"), oaiopt.WithHTTPClient(httpCli))
+	cli := New(&sdk)
+
+	imgOut, err := cli.GenerateImage(context.Background(), &ai.Img{Model: "gpt-image-1", Prompt: "cat"})
+	if err != nil {
+		t.Fatalf("GenerateImage failed: %v", err)
+	}
+	if imgOut.Usage == nil || imgOut.Usage.PromptTokens != 15 || imgOut.Usage.CompletionTokens != 45 || imgOut.Usage.TotalTokens != 60 {
+		t.Fatalf("unexpected image usage: %+v", imgOut.Usage)
+	}
+
+	out := completionToGenOut(&oai.ChatCompletion{
+		Choices: []oai.ChatCompletionChoice{{FinishReason: "stop", Message: oai.ChatCompletionMessage{Content: "ok"}}},
+		Usage:   oai.CompletionUsage{PromptTokens: 20, CompletionTokens: 10, TotalTokens: 0},
+	})
+	if out == nil || out.Usage.TotalTokens != 30 {
+		t.Fatalf("expected normalized TotalTokens=30, got %+v", out)
+	}
+}

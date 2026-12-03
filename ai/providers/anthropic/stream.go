@@ -108,6 +108,19 @@ func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 		}
 
 		switch v := ev.AsAny().(type) {
+		case claude.MessageDeltaEvent:
+			// anthropic-sdk-go's Message.Accumulate only updates OutputTokens on MessageDeltaEvent.
+			// Merge cumulative input/cache token counts when reported in message_delta (e.g. server tools
+			// or Anthropic-compatible gateways that report final input/cache usage at stream end).
+			if v.Usage.InputTokens > 0 {
+				r.acc.Usage.InputTokens = v.Usage.InputTokens
+			}
+			if v.Usage.CacheCreationInputTokens > 0 {
+				r.acc.Usage.CacheCreationInputTokens = v.Usage.CacheCreationInputTokens
+			}
+			if v.Usage.CacheReadInputTokens > 0 {
+				r.acc.Usage.CacheReadInputTokens = v.Usage.CacheReadInputTokens
+			}
 		case claude.MessageStopEvent:
 			out := messageToGenOut(&r.acc)
 			r.finished = true

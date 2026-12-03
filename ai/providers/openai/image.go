@@ -44,5 +44,13 @@ func (c *Client) GenerateImage(ctx context.Context, req *ai.Img) (*ai.ImgOut, er
 			B64JSON: im.B64JSON,
 		})
 	}
+	if resp.Usage.TotalTokens != 0 || resp.Usage.InputTokens != 0 || resp.Usage.OutputTokens != 0 {
+		u := ai.Usage{
+			PromptTokens:     resp.Usage.InputTokens,
+			CompletionTokens: resp.Usage.OutputTokens,
+			TotalTokens:      resp.Usage.TotalTokens,
+		}.Normalized()
+		out.Usage = &u
+	}
 	return out, nil
 }

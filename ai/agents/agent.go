@@ -51,6 +51,7 @@ type Agent struct {
 	toolMap                  map[string]tools.Tool
 	toolDefs                 []ai.ToolDef
 	Compactor                Compactor
+	usageMu                  sync.RWMutex
 	ModelContextSize         int64
 	ContextUsage             int64
 	ContextUsageRatio        float64
@@ -60,6 +61,7 @@ type Agent struct {
 	TotalCacheCreationTokens int64
 	TotalCacheReadTokens     int64
 	TotalReasoningTokens     int64
+	usageByModel             map[string]ai.Usage
 
 	history []ai.ModelMessage
 
@@ -120,6 +122,24 @@ type LoopResult struct {
 	LastMessage  *ai.ModelMessage
 	HitTurnLimit bool
 	HitToolLimit bool
+	// Usage 为本次 RunLoop 同步产生的总 Token 开销（含主循环、自动压缩与 SubAgent 委派，不含后台异步记忆）。
+	Usage ai.Usage
+	// UsageByModel 按模型名分桶记录本次 RunLoop 的 Token 开销，便于多模型混用时精确计费。
+	UsageByModel map[string]ai.Usage
+}
+
+// UsageSnapshot 是 Agent 用量与上下文占用的并发安全快照。
+type UsageSnapshot struct {
+	ModelContextSize         int64
+	ContextUsage             int64
+	ContextUsageRatio        float64
+	ContextRemaining         int64
+	TotalInputTokens         int64
+	TotalOutputTokens        int64
+	TotalCacheCreationTokens int64
+	TotalCacheReadTokens     int64
+	TotalReasoningTokens     int64
+	ByModel                  map[string]ai.Usage
 }
 
 func New(p ai.Provider, name string, model string, maxOutputTokens int64, system string, toolList []tools.Tool) *Agent {
@@ -143,8 +163,9 @@ func New(p ai.Provider, name string, model string, maxOutputTokens int64, system
 }
 
 type modelContextRule struct {
-	substring string
-	size      int64
+	substring   string
+	wordBounded bool
+	size        int64
 }
 
 var (
@@ -153,12 +174,15 @@ var (
 
 	defaultModelContextRules = []modelContextRule{
 		{substring: "gpt-4.1", size: 1000000},
+		{substring: "gemini-3", size: 1000000},
 		{substring: "gemini-2", size: 1000000},
 		{substring: "gemini-1.5", size: 1000000},
 		{substring: "gpt-5", size: 400000},
-		{substring: "o3", size: 200000},
-		{substring: "o4", size: 200000},
-		{substring: "o1", size: 200000},
+		{substring: "o1-mini", wordBounded: true, size: 128000},
+		{substring: "o1-preview", wordBounded: true, size: 128000},
+		{substring: "o3", wordBounded: true, size: 200000},
+		{substring: "o4", wordBounded: true, size: 200000},
+		{substring: "o1", wordBounded: true, size: 200000},
 		{substring: "claude-3-7", size: 200000},
 		{substring: "claude-sonnet-4", size: 200000},
 		{substring: "claude-opus-4", size: 200000},
@@ -169,14 +193,44 @@ var (
 		{substring: "claude-opus", size: 200000},
 		{substring: "claude-haiku", size: 200000},
 		{substring: "gpt-4o", size: 128000},
-		{substring: "gpt-4", size: 128000},
-		{substring: "gpt-3.5", size: 128000},
+		{substring: "gpt-4-turbo", size: 128000},
+		{substring: "gpt-4-0125", size: 128000},
+		{substring: "gpt-4-1106", size: 128000},
+		{substring: "gpt-4-vision", size: 128000},
+		{substring: "gpt-4-32k", size: 32768},
+		{substring: "gpt-4", size: 8192},
+		{substring: "gpt-3.5", size: 16385},
 		{substring: "deepseek", size: 128000},
 		{substring: "qwen", size: 128000},
 		{substring: "kimi", size: 128000},
 		{substring: "gemini", size: 128000},
 	}
 )
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func matchWordBounded(s, sub string) bool {
+	if sub == "" {
+		return false
+	}
+	for offset := 0; offset <= len(s)-len(sub); {
+		idx := strings.Index(s[offset:], sub)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(sub)
+		leftOK := start == 0 || !isASCIIAlnum(s[start-1])
+		rightOK := end == len(s) || !isASCIIAlnum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
 
 // RegisterModelContextSize 注册或覆盖特定模型名（精确匹配，大小写不敏感）的上下文窗口大小。
 func RegisterModelContextSize(model string, contextWindow int64) {
@@ -204,6 +258,12 @@ func inferModelContextSize(model string) int64 {
 	customModelContextMu.RUnlock()
 
 	for _, rule := range defaultModelContextRules {
+		if rule.wordBounded {
+			if matchWordBounded(m, rule.substring) {
+				return rule.size
+			}
+			continue
+		}
 		if strings.Contains(m, rule.substring) {
 			return rule.size
 		}
@@ -396,16 +456,112 @@ func (a *Agent) genRequest(msgs *[]ai.ModelMessage) *ai.Gen {
 	return req
 }
 
-func (a *Agent) applyUsage(u ai.Usage) {
-	if u.TotalTokens == 0 {
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+type runUsageCtxKey struct{}
+
+type runUsageCollector struct {
+	mu      sync.Mutex
+	total   ai.Usage
+	byModel map[string]ai.Usage
+}
+
+func (c *runUsageCollector) add(model string, u ai.Usage) {
+	if c == nil || isZeroUsage(u) {
+		return
 	}
-	a.ContextUsage = u.PromptTokens
+	u = u.Normalized()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.total = c.total.Add(u)
+	if c.byModel == nil {
+		c.byModel = map[string]ai.Usage{}
+	}
+	c.byModel[model] = c.byModel[model].Add(u)
+}
+
+func (c *runUsageCollector) snapshot() (ai.Usage, map[string]ai.Usage) {
+	if c == nil {
+		return ai.Usage{}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.byModel) == 0 {
+		return c.total, nil
+	}
+	cp := make(map[string]ai.Usage, len(c.byModel))
+	maps.Copy(cp, c.byModel)
+	return c.total, cp
+}
+
+func withRunUsageCollector(ctx context.Context, c *runUsageCollector) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, runUsageCtxKey{}, c)
+}
+
+func runUsageCollectorFromContext(ctx context.Context) *runUsageCollector {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(runUsageCtxKey{}).(*runUsageCollector)
+	return c
+}
+
+func isZeroUsage(u ai.Usage) bool {
+	return u.PromptTokens == 0 &&
+		u.CompletionTokens == 0 &&
+		u.TotalTokens == 0 &&
+		u.CacheCreationInputTokens == 0 &&
+		u.CacheReadInputTokens == 0 &&
+		u.ReasoningTokens == 0
+}
+
+// UsageSnapshot 返回当前 Agent 上下文占用与累计 Token 用量的并发安全快照。
+func (a *Agent) UsageSnapshot() UsageSnapshot {
+	a.usageMu.RLock()
+	defer a.usageMu.RUnlock()
+	var byModel map[string]ai.Usage
+	if len(a.usageByModel) > 0 {
+		byModel = make(map[string]ai.Usage, len(a.usageByModel))
+		maps.Copy(byModel, a.usageByModel)
+	}
+	return UsageSnapshot{
+		ModelContextSize:         a.ModelContextSize,
+		ContextUsage:             a.ContextUsage,
+		ContextUsageRatio:        a.ContextUsageRatio,
+		ContextRemaining:         a.ContextRemaining,
+		TotalInputTokens:         a.TotalInputTokens,
+		TotalOutputTokens:        a.TotalOutputTokens,
+		TotalCacheCreationTokens: a.TotalCacheCreationTokens,
+		TotalCacheReadTokens:     a.TotalCacheReadTokens,
+		TotalReasoningTokens:     a.TotalReasoningTokens,
+		ByModel:                  byModel,
+	}
+}
+
+func (a *Agent) addTotalsLocked(model string, u ai.Usage) {
+	u = u.Normalized()
 	a.TotalInputTokens += u.PromptTokens
 	a.TotalOutputTokens += u.CompletionTokens
 	a.TotalCacheCreationTokens += u.CacheCreationInputTokens
 	a.TotalCacheReadTokens += u.CacheReadInputTokens
 	a.TotalReasoningTokens += u.ReasoningTokens
+	if !isZeroUsage(u) {
+		if model == "" {
+			model = a.Config.Model
+		}
+		if a.usageByModel == nil {
+			a.usageByModel = map[string]ai.Usage{}
+		}
+		a.usageByModel[model] = a.usageByModel[model].Add(u)
+	}
+}
+
+func (a *Agent) updateContextUsageLocked(tokens int64) {
+	if tokens < 0 {
+		tokens = 0
+	}
+	a.ContextUsage = tokens
 	if a.ModelContextSize > 0 {
 		a.ContextUsageRatio = float64(a.ContextUsage) / float64(a.ModelContextSize)
 		a.ContextRemaining = max(a.ModelContextSize-a.ContextUsage, 0)
@@ -415,13 +571,74 @@ func (a *Agent) applyUsage(u ai.Usage) {
 	}
 }
 
+func (a *Agent) resetContextUsage() {
+	a.usageMu.Lock()
+	a.ContextUsage = 0
+	a.ContextUsageRatio = 0
+	a.ContextRemaining = 0
+	a.usageMu.Unlock()
+}
+
+func (a *Agent) setEstimatedContextUsage(estimatedTokens int64) {
+	a.usageMu.Lock()
+	a.updateContextUsageLocked(estimatedTokens)
+	a.usageMu.Unlock()
+}
+
+func (a *Agent) applyUsage(u ai.Usage) {
+	a.applyUsageCtx(context.Background(), u)
+}
+
+func (a *Agent) applyUsageCtx(ctx context.Context, u ai.Usage) {
+	u = u.Normalized()
+	model := a.Config.Model
+	a.usageMu.Lock()
+	a.addTotalsLocked(model, u)
+	// 仅在 Provider 返回有效 PromptTokens 时刷新上下文占用，避免无 usage 流（如 DisableStreamUsage）将其覆盖归零。
+	if u.PromptTokens > 0 {
+		a.updateContextUsageLocked(u.PromptTokens)
+	}
+	a.usageMu.Unlock()
+	if c := runUsageCollectorFromContext(ctx); c != nil {
+		c.add(model, u)
+	}
+}
+
+// addSideUsage 记录辅助调用（如压缩、记忆提取、Dream、SubAgent）的 Token 开销；
+// 仅累加总量与按模型分桶，不覆盖主对话的 ContextUsage。
+func (a *Agent) addSideUsage(model string, u ai.Usage) {
+	a.addSideUsageCtx(context.Background(), model, u)
+}
+
+func (a *Agent) addSideUsageCtx(ctx context.Context, model string, u ai.Usage) {
+	if isZeroUsage(u) {
+		return
+	}
+	u = u.Normalized()
+	if model == "" {
+		model = a.Config.Model
+	}
+	a.usageMu.Lock()
+	a.addTotalsLocked(model, u)
+	a.usageMu.Unlock()
+	if c := runUsageCollectorFromContext(ctx); c != nil {
+		c.add(model, u)
+	}
+}
+
+func (a *Agent) addSideUsageMapCtx(ctx context.Context, byModel map[string]ai.Usage) {
+	for model, u := range byModel {
+		a.addSideUsageCtx(ctx, model, u)
+	}
+}
+
 // Post 非流式调用底层 [ai.Provider.Generate]。
 func (a *Agent) Post(ctx context.Context, msgs *[]ai.ModelMessage) (*ai.GenOut, error) {
 	out, err := a.provider.Generate(ctx, a.genRequest(msgs))
 	if err != nil {
 		return nil, err
 	}
-	a.applyUsage(out.Usage)
+	a.applyUsageCtx(ctx, out.Usage)
 	return out, nil
 }
 
@@ -468,7 +685,7 @@ func (a *Agent) postStreaming(
 				if ev.Finish.Out != nil {
 					final = ev.Finish.Out
 				}
-				a.applyUsage(ev.Finish.Usage)
+				a.applyUsageCtx(ctx, ev.Finish.Usage)
 			}
 		case ai.StreamKindError:
 			if ev.Err != nil {
@@ -576,6 +793,9 @@ func (a *Agent) TaskToolDef() tools.Tool {
 				}
 			},
 		})
+		if res != nil {
+			a.addSideUsageMapCtx(ctx, res.UsageByModel)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -617,6 +837,7 @@ func (a *Agent) RunLoop(ctx context.Context, opts LoopOptions) (result *LoopResu
 
 	if opts.ResetHistory {
 		*history = []ai.ModelMessage{}
+		a.resetContextUsage()
 		a.memoryCursorMu.Lock()
 		a.lastExtractedMsgCount = 0
 		a.memoryCursorMu.Unlock()
@@ -638,6 +859,11 @@ func (a *Agent) RunLoop(ctx context.Context, opts LoopOptions) (result *LoopResu
 	}
 
 	result = &LoopResult{}
+	runCollector := &runUsageCollector{}
+	runCtx := withRunUsageCollector(ctx, runCollector)
+	defer func() {
+		result.Usage, result.UsageByModel = runCollector.snapshot()
+	}()
 	defer func() {
 		if runErr != nil || ctx.Err() != nil {
 			return
@@ -674,11 +900,11 @@ func (a *Agent) RunLoop(ctx context.Context, opts LoopOptions) (result *LoopResu
 	}()
 	for turn := 0; turn < maxTurns; turn++ {
 		if a.Compactor != nil {
-			if err := a.Compactor.BeforeModelCall(ctx, a, history); err != nil {
+			if err := a.Compactor.BeforeModelCall(runCtx, a, history); err != nil {
 				return result, err
 			}
 		}
-		resp, err := a.postStreaming(ctx, history, opts.OnTextDelta, opts.OnThinkingDelta)
+		resp, err := a.postStreaming(runCtx, history, opts.OnTextDelta, opts.OnThinkingDelta)
 		if err != nil {
 			return result, err
 		}
@@ -736,7 +962,7 @@ func (a *Agent) RunLoop(ctx context.Context, opts LoopOptions) (result *LoopResu
 					opts.OnToolCall(toolName, call.Arguments)
 				}
 
-				tr := a.ExecTool(ctx, call.ID, toolName, call.Arguments, func(data string) {
+				tr := a.ExecTool(runCtx, call.ID, toolName, call.Arguments, func(data string) {
 					if opts.OnToolData != nil {
 						opts.OnToolData(toolName, data)
 					}

@@ -18,6 +18,7 @@ import (
 
 const (
 	defaultCharsPerToken        = 4
+	defaultImageEstimateTokens  = 1000
 	defaultCompactMaxSourceChar = 120000
 )
 
@@ -176,6 +177,7 @@ func (c *DefaultCompactor) BeforeModelCall(ctx context.Context, a *Agent, histor
 	}
 	merged = append(merged, newSlice...)
 	*history = merged
+	a.setEstimatedContextUsage(estimateRequestTokens(a, merged))
 	c.mu.Lock()
 	c.lastCompactTurn = curTurn
 	c.mu.Unlock()
@@ -261,15 +263,16 @@ func (c *DefaultCompactor) CompactToolResult(_ *Agent, tr ai.ToolResultPart) ai.
 }
 
 func (c *DefaultCompactor) shouldAutoCompact(a *Agent, history *[]ai.ModelMessage) bool {
-	if a.ContextUsageRatio >= c.Config.Auto.TriggerUsageRatio {
+	snap := a.UsageSnapshot()
+	if snap.ContextUsageRatio >= c.Config.Auto.TriggerUsageRatio {
 		return true
 	}
-	if c.Config.Auto.TriggerRemainTokens > 0 && a.ContextRemaining > 0 && a.ContextRemaining <= c.Config.Auto.TriggerRemainTokens {
+	if c.Config.Auto.TriggerRemainTokens > 0 && snap.ContextUsage > 0 && snap.ModelContextSize > 0 && snap.ContextRemaining <= c.Config.Auto.TriggerRemainTokens {
 		return true
 	}
-	estimatedTokens := estimateHistoryTokens(*history)
-	if a.ModelContextSize > 0 {
-		return float64(estimatedTokens)/float64(a.ModelContextSize) >= c.Config.Auto.TriggerUsageRatio
+	if snap.ModelContextSize > 0 {
+		estimatedTokens := estimateRequestTokens(a, *history)
+		return float64(estimatedTokens)/float64(snap.ModelContextSize) >= c.Config.Auto.TriggerUsageRatio
 	}
 	return false
 }
@@ -295,8 +298,7 @@ func (c *DefaultCompactor) summarize(ctx context.Context, a *Agent, source strin
 		return "", err
 	}
 	if out != nil {
-		a.TotalInputTokens += out.Usage.PromptTokens
-		a.TotalOutputTokens += out.Usage.CompletionTokens
+		a.addSideUsageCtx(ctx, a.Config.Model, out.Usage)
 	}
 	if out == nil || strings.TrimSpace(out.Text) == "" {
 		return "（auto-compact: 空摘要）", nil
@@ -348,19 +350,57 @@ func renderHistoryText(msgs []ai.ModelMessage) string {
 	return sb.String()
 }
 
+func estimateTextTokens(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	var asciiBytes int64
+	var nonASCIIRunes int64
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			asciiBytes++
+		} else {
+			nonASCIIRunes++
+		}
+	}
+	// ASCII 按约 4 字符/token，非 ASCII（如中文/CJK）按约 1.5 token/字符估算，避免中文严重低估。
+	return asciiBytes/defaultCharsPerToken + (nonASCIIRunes*3+1)/2
+}
+
 func estimateHistoryTokens(msgs []ai.ModelMessage) int64 {
-	totalChars := 0
+	var total int64
 	for _, m := range msgs {
+		total += 4 // 每条消息基础角色/结构开销
 		for _, p := range m.Parts {
 			switch v := p.(type) {
 			case ai.TextPart:
-				totalChars += len(v.Text)
+				total += estimateTextTokens(v.Text)
+			case ai.ThinkingPart:
+				total += estimateTextTokens(v.Thinking)
+			case ai.ImagePart:
+				total += defaultImageEstimateTokens
 			case ai.ToolCallPart:
-				totalChars += len(v.Name) + len(v.ID) + len(v.Arguments)
+				total += estimateTextTokens(v.Name) + estimateTextTokens(v.ID) + estimateTextTokens(string(v.Arguments))
 			case ai.ToolResultPart:
-				totalChars += len(v.Content) + len(v.ToolCallID)
+				total += estimateTextTokens(v.Content) + estimateTextTokens(v.ToolCallID)
 			}
 		}
 	}
-	return int64(totalChars/defaultCharsPerToken) + 1
+	if total == 0 {
+		return 1
+	}
+	return total
+}
+
+func estimateRequestTokens(a *Agent, msgs []ai.ModelMessage) int64 {
+	total := estimateHistoryTokens(msgs)
+	if a == nil {
+		return total
+	}
+	total += estimateTextTokens(a.Config.Prompt)
+	total += estimateTextTokens(a.memorySystemMemory)
+	for _, td := range a.toolDefs {
+		total += estimateTextTokens(td.Name) + estimateTextTokens(td.Description) + estimateTextTokens(string(td.Parameters)) + 8
+	}
+	return total
 }

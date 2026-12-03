@@ -178,7 +178,7 @@ func (r *streamReader) Next(ctx context.Context) (ai.StreamEvent, error) {
 		}
 
 		if len(chunk.Choices) == 0 {
-			if r.hasUsage {
+			if r.sawFinishReason && r.hasUsage {
 				r.flushOpenTools()
 				r.pending = append(r.pending, r.buildFinishEvent())
 			}

@@ -62,12 +62,15 @@ func (a *Agent) runDreamLLMConsolidation(ctx context.Context, workdir string, se
 	})
 
 	before, _ := memory.ScanMemoryFilesForWorkdir(workdir)
-	_, runErr := dreamAgent.RunLoop(ctx, LoopOptions{
+	dreamRes, runErr := dreamAgent.RunLoop(ctx, LoopOptions{
 		ResetHistory: true,
 		MaxTurns:     8,
 		MaxToolCalls: 64,
 		Input:        ptrMessage(ai.UserText(prompt)),
 	})
+	if dreamRes != nil {
+		a.addSideUsageMapCtx(context.Background(), dreamRes.UsageByModel)
+	}
 	if runErr != nil {
 		return 0, runErr
 	}

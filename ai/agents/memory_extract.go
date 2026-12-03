@@ -98,6 +98,7 @@ func (a *Agent) extractMemoriesFromConversation(ctx context.Context, conversatio
 	if err != nil || out == nil {
 		return nil, err
 	}
+	a.addSideUsage(a.Config.Model, out.Usage)
 	payload := strings.TrimSpace(out.Text)
 	if payload == "" {
 		return nil, nil
